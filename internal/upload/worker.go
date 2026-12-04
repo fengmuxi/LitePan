@@ -363,6 +363,7 @@ func (m *Manager) executeUpload(ctx context.Context, taskID string) {
 		status = StatusSkipped
 	}
 	m.cleanupLocalSource(localPath, cleanupLocalPath, cleanupLocalMode)
+	m.releaseTaskTempBytes(taskID)
 	m.patch(taskID, func(st *taskState) {
 		st.Status = status
 		st.Phase = PhaseUploading

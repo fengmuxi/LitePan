@@ -14,6 +14,8 @@ const (
 	KeyCachePersistenceEnabled     = "cache_persistence_enabled"
 	KeyCachePersistenceIntervalMin = "cache_persistence_interval_minutes"
 	KeyUploadTaskConcurrency       = "upload_task_concurrency"
+	KeyUploadTempQuotaMB           = "upload_temp_quota_mb"
+	KeyFailedTempRetentionDays     = "failed_temp_retention_days"
 	KeyBuiltinOfflineTempDir       = "builtin_offline_temp_dir"
 	KeyBuiltinOfflineMaxSpeedMB    = "builtin_offline_max_speed_mb"
 	KeyBuiltinOfflineBTPort        = "builtin_offline_bt_port"
@@ -168,6 +170,8 @@ func defaultSpecs() []Spec {
 		boolSpec(KeyCachePersistenceEnabled, "performance", "启用缓存持久化", "定时将未过期元数据缓存写入磁盘，重启后恢复。", "true"),
 		intSpec(KeyCachePersistenceIntervalMin, "performance", "持久化快照间隔", "缓存写入磁盘的间隔，修改后立即生效。", "10", "分钟", 1, 1440),
 		intSpec(KeyUploadTaskConcurrency, "performance", "任务并发数", "上传、跨盘下载和内置下载三个队列各自使用该并发上限，队列之间不共享槽位；修改后立即生效。", "3", "个", 1, 5),
+		intSpec(KeyUploadTempQuotaMB, "performance", "临时文件空间上限", "跨盘下载任务占用的临时文件总大小上限，0 表示不限制。达到上限后新下载任务等待，已有任务上传完成释放空间后自动继续。单个文件超过上限时允许放行。", "0", "MB", 0, 102400),
+		intSpec(KeyFailedTempRetentionDays, "performance", "失败任务临时文件保留天数", "失败或已取消的跨盘任务，其临时文件保留该天数后自动清理并释放空间；暂停中的任务不受影响。", "7", "天", 1, 365),
 		stringSpec(KeyBuiltinOfflineTempDir, "performance", "内置离线临时目录", "内置下载器缓存文件所在的容器内路径；Docker 请先把宿主机目录映射进容器。修改后新任务立即使用。", "data/builtin_offline"),
 		intSpec(KeyBuiltinOfflineMaxSpeedMB, "performance", "内置离线限速", "HTTP 与 Magnet 共用的全局下载限速；填 0 表示不限速。", "0", "MB/s", 0, 10240),
 		intSpec(KeyBuiltinOfflineBTPort, "performance", "磁力下载端口", "用于磁力/BT 下载连接其他节点；Docker Bridge 网络需同时映射同一 TCP/UDP 端口，Host 网络无需映射。填 0 表示随机端口，修改后立即应用。", "42069", "", 0, 65535),

@@ -76,6 +76,9 @@ func (h *Handler) applyTaskRuntimeFromSettings(ctx context.Context, in map[strin
 	if _, ok := in[settings.KeyUploadTaskConcurrency]; ok && h.uploads != nil {
 		h.uploads.RefreshConcurrencyLimit(ctx)
 	}
+	if _, ok := in[settings.KeyUploadTempQuotaMB]; ok && h.uploads != nil {
+		h.uploads.RefreshTempQuota(ctx)
+	}
 	if h.offlineDownloads != nil {
 		h.offlineDownloads.RefreshRuntimeSettings(in)
 	}

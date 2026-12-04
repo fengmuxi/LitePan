@@ -32,6 +32,82 @@ func (m *Manager) RefreshConcurrencyLimit(ctx context.Context) int {
 	return limit
 }
 
+// RefreshTempQuota 刷新跨盘下载临时文件总配额（MB 转字节），0 表示不限制。
+// 调小配额不回收已占用空间，只阻止新的下载任务准入。
+func (m *Manager) RefreshTempQuota(ctx context.Context) int64 {
+	quotaMB := 0
+	if m.settings != nil {
+		if v := m.settings.Int(settings.KeyUploadTempQuotaMB); v > 0 {
+			quotaMB = v
+		}
+	}
+	quotaBytes := int64(quotaMB) * 1024 * 1024
+	m.mu.Lock()
+	m.tempQuotaBytes = quotaBytes
+	m.mu.Unlock()
+	m.runCond.Broadcast()
+	return quotaBytes
+}
+
+// canReserveTempBytes 判断一个下载任务能否预扣临时空间。
+// 单文件本身超过总配额时放行，避免队列永久阻塞。
+// canReserveTempBytesLocked 判断一个下载任务能否预扣临时空间。
+// alreadyReserved 为该任务此前已计入 tempReservedBytes 的部分，重试时不应重复计算。
+func (m *Manager) canReserveTempBytesLocked(size, alreadyReserved int64) bool {
+	if m.tempQuotaBytes <= 0 || size <= 0 || size > m.tempQuotaBytes {
+		return true
+	}
+	return m.tempReservedBytes-alreadyReserved+size <= m.tempQuotaBytes
+}
+
+// reserveTempBytesLocked 在下载任务获得槽位时预扣并记录到任务上，
+// 返回预扣额（单文件超限或不限额时记 0，避免双重计数）。
+func (m *Manager) reserveTempBytesLocked(st *taskState, size int64) int64 {
+	if st == nil || m.tempQuotaBytes <= 0 || size <= 0 || size > m.tempQuotaBytes {
+		return 0
+	}
+	// 失败/暂停重试时该文件仍占着空间，预扣记录也还在：不要重复计数。
+	if st.tempReserved > 0 {
+		return 0
+	}
+	st.tempReserved = size
+	m.tempReservedBytes += size
+	return size
+}
+
+// releaseTaskTempBytes 释放任务记录的预扣额并唤醒等待中的下载任务。
+// 重复调用是安全的：释放后会把 st.tempReserved 清零。
+func (m *Manager) releaseTaskTempBytes(taskID string) {
+	m.mu.Lock()
+	st, ok := m.tasks[taskID]
+	if !ok || st.tempReserved <= 0 {
+		m.mu.Unlock()
+		return
+	}
+	size := st.tempReserved
+	st.tempReserved = 0
+	m.tempReservedBytes -= size
+	if m.tempReservedBytes < 0 {
+		m.tempReservedBytes = 0
+	}
+	m.mu.Unlock()
+	m.runCond.Broadcast()
+}
+
+// releaseTempBytesSize 按字节数释放，供启动校准后按实际文件大小回收的场景使用。
+func (m *Manager) releaseTempBytesSize(size int64) {
+	if size <= 0 {
+		return
+	}
+	m.mu.Lock()
+	m.tempReservedBytes -= size
+	if m.tempReservedBytes < 0 {
+		m.tempReservedBytes = 0
+	}
+	m.mu.Unlock()
+	m.runCond.Broadcast()
+}
+
 func (m *Manager) taskSlotKindLocked(st *taskState) queueSlotKind {
 	if isCrossTransferDownload(st) {
 		return queueSlotDownload
@@ -39,10 +115,14 @@ func (m *Manager) taskSlotKindLocked(st *taskState) queueSlotKind {
 	return queueSlotUpload
 }
 
-func (m *Manager) canAcquireSlotLocked(kind queueSlotKind) bool {
+func (m *Manager) canAcquireSlotLocked(kind queueSlotKind, st *taskState, fileBytes int64) bool {
 	switch kind {
 	case queueSlotDownload:
-		return m.runningDownloads < m.limit
+		already := int64(0)
+		if st != nil {
+			already = st.tempReserved
+		}
+		return m.runningDownloads < m.limit && m.canReserveTempBytesLocked(fileBytes, already)
 	case queueSlotUpload:
 		return m.runningUploads < m.limit
 	default:
@@ -50,10 +130,11 @@ func (m *Manager) canAcquireSlotLocked(kind queueSlotKind) bool {
 	}
 }
 
-func (m *Manager) acquireSlotLocked(kind queueSlotKind) {
+func (m *Manager) acquireSlotLocked(kind queueSlotKind, st *taskState, fileBytes int64) {
 	switch kind {
 	case queueSlotDownload:
 		m.runningDownloads++
+		m.reserveTempBytesLocked(st, fileBytes)
 	case queueSlotUpload:
 		m.runningUploads++
 	}
@@ -75,17 +156,24 @@ func (m *Manager) releaseSlot(kind queueSlotKind) {
 	m.runCond.Broadcast()
 }
 
-func pendingMessage(st *taskState) string {
+// pendingMessageWithQuota 在等待原因里区分「临时空间已满」，便于任务面板排障。
+func pendingMessageWithQuota(st *taskState, quotaFull bool) string {
 	if st == nil {
 		return "等待上传"
 	}
 	if st.resumePriority {
 		if isCrossTransferDownload(st) {
+			if quotaFull {
+				return "等待临时空间释放后继续源盘下载"
+			}
 			return "准备继续源盘下载"
 		}
 		return "准备继续上传"
 	}
 	if isCrossTransferDownload(st) {
+		if quotaFull {
+			return "等待临时空间释放后从源盘下载"
+		}
 		return "等待源盘下载"
 	}
 	if len(st.resumeData) > 0 {
@@ -149,8 +237,13 @@ func (m *Manager) acquireRunSlot(taskID string, done chan struct{}, cancel conte
 			return queueSlotNone, false
 		}
 		kind := m.taskSlotKindLocked(st)
-		if m.canAcquireSlotLocked(kind) && m.isNextPendingTaskLocked(taskID, kind) {
-			m.acquireSlotLocked(kind)
+		fileBytes := int64(0)
+		if kind == queueSlotDownload {
+			fileBytes = st.TotalBytes
+		}
+		quotaFull := kind == queueSlotDownload && !m.canReserveTempBytesLocked(fileBytes, st.tempReserved)
+		if m.canAcquireSlotLocked(kind, st, fileBytes) && m.isNextPendingTaskLocked(taskID, kind) {
+			m.acquireSlotLocked(kind, st, fileBytes)
 			st.resumePriority = false
 			st.cancel = cancel
 			m.mu.Unlock()
@@ -159,7 +252,7 @@ func (m *Manager) acquireRunSlot(taskID string, done chan struct{}, cancel conte
 			}
 			return kind, true
 		}
-		message := pendingMessage(st)
+		message := pendingMessageWithQuota(st, quotaFull)
 		if st.Message != message {
 			st.Message = message
 			st.UpdatedAt = timeutil.UnixFloat(time.Now())

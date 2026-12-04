@@ -1,0 +1,186 @@
+package upload
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestTempQuotaAdmission(t *testing.T) {
+	m := NewManager(Options{})
+	m.tempQuotaBytes = 100
+	defer m.runCancel()
+
+	st := &taskState{Task: Task{TotalBytes: 60, SourceType: SourceTypeCrossTransfer}}
+
+	m.mu.Lock()
+	allowed := m.canAcquireSlotLocked(queueSlotDownload, st, st.TotalBytes)
+	m.mu.Unlock()
+	if !allowed {
+		t.Fatal("60 within 100 quota should be allowed")
+	}
+
+	m.mu.Lock()
+	m.acquireSlotLocked(queueSlotDownload, st, st.TotalBytes)
+	m.mu.Unlock()
+	if got := m.tempReservedBytes; got != 60 {
+		t.Fatalf("reserved=%d, want 60", got)
+	}
+	if got := st.tempReserved; got != 60 {
+		t.Fatalf("task reserved=%d, want 60", got)
+	}
+
+	m.mu.Lock()
+	blocked := m.canAcquireSlotLocked(queueSlotDownload, &taskState{Task: Task{TotalBytes: 50}}, 50)
+	m.mu.Unlock()
+	if blocked {
+		t.Fatal("50 with only 40 left should be blocked")
+	}
+
+	// 重试同一任务：已预扣的部分不应重复计算。
+	m.mu.Lock()
+	retryAllowed := m.canAcquireSlotLocked(queueSlotDownload, st, st.TotalBytes)
+	m.mu.Unlock()
+	if !retryAllowed {
+		t.Fatal("retry of already-reserved task should be allowed")
+	}
+}
+
+func TestTempQuotaSingleOversizedFile(t *testing.T) {
+	m := NewManager(Options{})
+	m.tempQuotaBytes = 100
+	defer m.runCancel()
+
+	m.mu.Lock()
+	allowed := m.canAcquireSlotLocked(queueSlotDownload, &taskState{Task: Task{TotalBytes: 500}}, 500)
+	m.mu.Unlock()
+	if !allowed {
+		t.Fatal("single oversized file should be allowed to avoid permanent stall")
+	}
+}
+
+func TestTempQuotaDisabled(t *testing.T) {
+	m := NewManager(Options{})
+	m.tempQuotaBytes = 0
+	defer m.runCancel()
+
+	m.mu.Lock()
+	m.acquireSlotLocked(queueSlotDownload, &taskState{}, 1<<40)
+	allowed := m.canAcquireSlotLocked(queueSlotDownload, &taskState{Task: Task{TotalBytes: 1 << 40}}, 1<<40)
+	m.mu.Unlock()
+	if !allowed {
+		t.Fatal("quota 0 means unlimited")
+	}
+	if got := m.tempReservedBytes; got != 0 {
+		t.Fatalf("unlimited mode should not reserve, got %d", got)
+	}
+}
+
+func TestReleaseTaskTempBytes(t *testing.T) {
+	m := NewManager(Options{})
+	m.tempQuotaBytes = 100
+	defer m.runCancel()
+
+	st := &taskState{Task: Task{TaskID: "t1", TotalBytes: 60, SourceType: SourceTypeCrossTransfer}}
+	m.tasks["t1"] = st
+	m.mu.Lock()
+	m.acquireSlotLocked(queueSlotDownload, st, st.TotalBytes)
+	m.mu.Unlock()
+
+	m.releaseTaskTempBytes("t1")
+	if got := m.tempReservedBytes; got != 0 {
+		t.Fatalf("reserved after release=%d, want 0", got)
+	}
+	if got := st.tempReserved; got != 0 {
+		t.Fatalf("task reserved after release=%d, want 0", got)
+	}
+
+	// 重复释放安全。
+	m.releaseTaskTempBytes("t1")
+	if got := m.tempReservedBytes; got != 0 {
+		t.Fatalf("double release should be safe, got %d", got)
+	}
+}
+
+func TestCleanupExpiredFailedTemp(t *testing.T) {
+	dir := t.TempDir()
+	m := NewManager(Options{DataDir: dir})
+	defer m.runCancel()
+
+	oldPath := filepath.Join(dir, "old.bin")
+	if err := os.WriteFile(oldPath, []byte("123456"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	freshPath := filepath.Join(dir, "fresh.bin")
+	if err := os.WriteFile(freshPath, []byte("abcdef"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pausedPath := filepath.Join(dir, "paused.bin")
+	if err := os.WriteFile(pausedPath, []byte("xyz"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	oldTime := time.Now().Add(-10 * 24 * time.Hour)
+	now := time.Now()
+	m.tasks["old"] = &taskState{
+		Task:         Task{TaskID: "old", Status: StatusFailed, TotalBytes: 6, UpdatedAt: timeToFloat(oldTime), SourceType: SourceTypeCrossTransfer},
+		localPath:    oldPath,
+		tempReserved: 6,
+	}
+	m.tasks["fresh"] = &taskState{
+		Task:      Task{TaskID: "fresh", Status: StatusFailed, TotalBytes: 6, UpdatedAt: timeToFloat(now), SourceType: SourceTypeCrossTransfer},
+		localPath: freshPath,
+	}
+	m.tasks["paused"] = &taskState{
+		Task:      Task{TaskID: "paused", Status: StatusPaused, TotalBytes: 3, UpdatedAt: timeToFloat(oldTime), SourceType: SourceTypeCrossTransfer},
+		localPath: pausedPath,
+	}
+	m.tempReservedBytes = 9
+
+	n := m.CleanupExpiredFailedTemp(context.Background(), 7*24*time.Hour)
+	if n != 1 {
+		t.Fatalf("cleaned=%d, want 1", n)
+	}
+	if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
+		t.Fatalf("old temp file should be removed, err=%v", err)
+	}
+	if _, err := os.Stat(freshPath); err != nil {
+		t.Fatalf("fresh temp file should be kept, err=%v", err)
+	}
+	if _, err := os.Stat(pausedPath); err != nil {
+		t.Fatalf("paused temp file should be kept, err=%v", err)
+	}
+	if got := m.tempReservedBytes; got != 3 {
+		t.Fatalf("reserved after cleanup=%d, want 3", got)
+	}
+}
+
+func TestCalibrateTempReserved(t *testing.T) {
+	dir := t.TempDir()
+	m := NewManager(Options{DataDir: dir})
+	m.tempQuotaBytes = 1000
+	defer m.runCancel()
+
+	path := filepath.Join(dir, "partial.bin")
+	if err := os.WriteFile(path, []byte("12345"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m.tasks["t"] = &taskState{
+		Task:      Task{TaskID: "t", Status: StatusPaused, TotalBytes: 100, SourceType: SourceTypeCrossTransfer},
+		localPath: path,
+	}
+
+	m.calibrateTempReserved()
+	if got := m.tempReservedBytes; got != 5 {
+		t.Fatalf("calibrated reserved=%d, want actual file size 5", got)
+	}
+	if got := m.tasks["t"].tempReserved; got != 5 {
+		t.Fatalf("task reserved=%d, want 5", got)
+	}
+}
+
+func timeToFloat(t time.Time) float64 {
+	return float64(t.UnixNano()) / 1e9
+}

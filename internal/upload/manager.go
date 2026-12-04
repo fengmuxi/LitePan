@@ -54,6 +54,8 @@ type Manager struct {
 	limit                   int
 	runningUploads          int
 	runningDownloads        int
+	tempQuotaBytes          int64
+	tempReservedBytes       int64
 	runCond                 sync.Cond
 	subs                    map[chan []byte]struct{}
 	broadcastPending        bool
@@ -103,8 +105,15 @@ func NewManager(opts Options) *Manager {
 	}
 	m.tempRegistry = NewTempRegistry()
 	_ = m.RefreshConcurrencyLimit(context.Background())
-	m.restoreTasks()
-	m.initTempCleanup()
+	_ = m.RefreshTempQuota(context.Background())
+	restored := m.restoreTasks()
+	m.calibrateTempReserved()
+	// 任务记录未恢复时禁止按 maxAge=0 全量清理，否则会把仍被任务引用的临时文件当成孤儿删掉。
+	if restored {
+		m.initTempCleanup()
+	} else if m.log != nil {
+		m.log.Warn("任务记录恢复失败，已跳过启动临时文件清理以免误删")
+	}
 	return m
 }
 

@@ -38,9 +38,11 @@ func (m *Manager) deletePersisted(taskID string) {
 	}
 }
 
-func (m *Manager) restoreTasks() {
+// restoreTasks 从数据库恢复任务，返回是否成功完成恢复。
+// 调用方据此决定是否执行启动临时文件清理：恢复失败时清理会把仍被引用的文件误判为孤儿。
+func (m *Manager) restoreTasks() bool {
 	if m.repo == nil {
-		return
+		return true
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -50,7 +52,7 @@ func (m *Manager) restoreTasks() {
 		if m.log != nil {
 			m.log.Warn("上传任务恢复失败", "err", err)
 		}
-		return
+		return false
 	}
 	var resume []string
 	var persist []*taskState
@@ -89,6 +91,7 @@ func (m *Manager) restoreTasks() {
 	for _, id := range resume {
 		go m.runTask(id)
 	}
+	return true
 }
 
 func uploadNeedsLocalFile(st *taskState) bool {

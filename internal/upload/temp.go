@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"litepan/internal/settings"
 	"litepan/pkg/safego"
 )
 
@@ -143,9 +144,42 @@ func (m *Manager) StartTempCleanup(ctx context.Context) {
 						m.log.Info("上传临时文件清理完成", "deleted", n)
 					}
 				})
+				safego.Guard(m.log, "upload.failed_temp_cleanup", func() {
+					days := 0
+					if m.settings != nil {
+						days = m.settings.Int(settings.KeyFailedTempRetentionDays)
+					}
+					if days <= 0 {
+						return
+					}
+					n := m.CleanupExpiredFailedTemp(ctx, time.Duration(days)*24*time.Hour)
+					if n > 0 {
+						m.log.Info("失败任务临时文件清理完成", "deleted", n)
+					}
+				})
 			}
 		}
 	}()
+}
+
+// calibrateTempReserved 在服务启动时按磁盘上真实存在的临时文件校准预扣量。
+// 用实际文件大小而非 Task.TotalBytes：重启时文件可能只下载了一部分，
+// 且 TotalBytes 在下载完成后会被源文件真实大小覆盖。
+func (m *Manager) calibrateTempReserved() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.tempReservedBytes = 0
+	for _, st := range m.tasks {
+		st.tempReserved = 0
+		if st.localPath == "" {
+			continue
+		}
+		info, err := os.Stat(st.localPath)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		m.reserveTempBytesLocked(st, info.Size())
+	}
 }
 
 func (m *Manager) initTempCleanup() {
@@ -154,4 +188,56 @@ func (m *Manager) initTempCleanup() {
 	} else if n > 0 {
 		m.log.Info("上传临时文件启动清理完成", "deleted", n)
 	}
+}
+
+// CleanupExpiredFailedTemp 回收失败或已取消任务的过期临时文件并释放配额。
+// 暂停中的任务不受影响：用户可能只是在长时间等待后恢复。
+func (m *Manager) CleanupExpiredFailedTemp(ctx context.Context, retention time.Duration) int {
+	if retention <= 0 {
+		return 0
+	}
+	m.mu.Lock()
+	var expired []struct {
+		taskID string
+		path   string
+		size   int64
+	}
+	for _, st := range m.tasks {
+		if st.Status != StatusFailed && st.Status != StatusCanceled {
+			continue
+		}
+		if st.localPath == "" {
+			continue
+		}
+		idle := time.Since(time.Unix(int64(st.UpdatedAt), 0))
+		if idle < retention {
+			continue
+		}
+		info, err := os.Stat(st.localPath)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		expired = append(expired, struct {
+			taskID string
+			path   string
+			size   int64
+		}{taskID: st.TaskID, path: st.localPath, size: info.Size()})
+	}
+	m.mu.Unlock()
+
+	cleaned := 0
+	for _, item := range expired {
+		if ctx.Err() != nil {
+			break
+		}
+		m.removeLocalFile(item.path + ".download")
+		m.removeLocalFile(item.path + ".download.tmp")
+		m.removeLocalFile(item.path)
+		m.releaseTaskTempBytes(item.taskID)
+		cleaned++
+		if m.log != nil {
+			m.log.Info("已回收失败任务临时文件", "task_id", item.taskID, "bytes", item.size)
+		}
+	}
+	return cleaned
 }

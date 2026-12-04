@@ -84,6 +84,7 @@ type taskState struct {
 	localPath      string
 	conflictPolicy string
 	resumePriority bool
+	tempReserved   int64 // 本任务下载阶段预扣的临时空间字节数，文件删除时释放
 	cancel         context.CancelFunc
 	cancelMode     string
 	runDone        chan struct{}

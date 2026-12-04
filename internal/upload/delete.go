@@ -264,6 +264,8 @@ func (m *Manager) cleanupLocalSourceAfterDelete(st *taskState) {
 		m.removeLocalFile(st.localPath + ".download")
 		m.removeLocalFile(st.localPath + ".download.tmp")
 	}
+	// 任务已从 map 移除，按记录值释放预扣；用 releaseTaskTempBytes 取不到任务了。
+	m.releaseTempBytesSize(st.tempReserved)
 	if st.CleanupLocalMode != "" {
 		m.cleanupLocalSource(st.localPath, st.CleanupLocalPath, st.CleanupLocalMode)
 		return
