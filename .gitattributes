@@ -1,0 +1,3 @@
+# 前端构建产物：由 npm run build 生成并压缩，不要手工编辑。
+# 冲突时以重新构建的结果为准；此属性只影响 GitHub diff 展示，不改变合并行为。
+internal/api/web/** linguist-generated=true
