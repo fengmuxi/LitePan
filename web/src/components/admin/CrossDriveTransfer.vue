@@ -999,7 +999,10 @@ async function start() {
             delete node.transferred
             delete node.relay
             delete node.skipped
-            delete node.transferError
+            // 秒传失败也要留下原因（如「未命中秒传」或网盘返回的错误），
+            // 否则用户只知道失败、不知道为什么。
+            if (msg.error) node.transferError = String(msg.error)
+            else delete node.transferError
           } else if (msg.mode === 'relay') {
             node.relay = true
             delete node.skipped

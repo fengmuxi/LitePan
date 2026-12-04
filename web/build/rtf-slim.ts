@@ -7,6 +7,12 @@ const RTF_SRC = fileURLToPath(new URL("../node_modules/rtf.js/src/", import.meta
 const SHIM = fileURLToPath(new URL("./codepage-shim.ts", import.meta.url));
 const LEGACY_TABLE_MARKER = '"__RTF_LEGACY_CODEPAGES__"';
 
+// rolldown/vite 在 Windows 上传入的 id 是正斜杠绝对路径，而 fileURLToPath
+// 返回反斜杠路径；不统一分隔符会导致 load 钩子的前缀判断永远不成立。
+const toPosix = (p: string) => p.replace(/\\/g, "/");
+const RTF_SRC_POSIX = toPosix(RTF_SRC);
+const SHIM_POSIX = toPosix(SHIM);
+
 function legacyCodepageTables(): string {
   const cptable = createRequire(import.meta.url)("codepage") as Record<string, { dec?: (string | undefined)[] }>;
   const tables = Object.fromEntries(Object.entries(cptable)
@@ -43,10 +49,11 @@ export function rtfjsSource(): Plugin {
       return null;
     },
     load(id) {
-      if (id === SHIM) {
+      const normalized = toPosix(id);
+      if (normalized === SHIM_POSIX) {
         return readFileSync(id, "utf8").replace(LEGACY_TABLE_MARKER, legacyCodepageTables());
       }
-      if (!id.startsWith(RTF_SRC) || !id.endsWith(".ts")) return null;
+      if (!normalized.startsWith(RTF_SRC_POSIX) || !normalized.endsWith(".ts")) return null;
       const code = readFileSync(id, "utf8");
       const patched = code.replace(
         /\b(import|export)\s*\{([^}]*)\}/g,

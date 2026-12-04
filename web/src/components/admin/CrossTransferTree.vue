@@ -29,7 +29,7 @@
       <span class="t-ic file"><SvgIcon name="file" size="1em" /></span>
       <span class="t-name">{{ node.name }}</span>
       <span class="t-meta">{{ fmtSize(node.size) }}</span>
-      <span v-if="mode === 'src'" class="tag" :class="statusClass(node)" :title="node.transferError || ''">
+      <span v-if="mode === 'src'" class="tag" :class="statusClass(node)" :title="statusTitle(node)">
         <BusySpinner v-if="node.state === 'run'" :size="12" />
         <SvgIcon v-else :name="statusIcon(node)" size="1em" />
         {{ statusText(node) }}
@@ -88,11 +88,23 @@ const statusText = (n) => {
   if (n.transferred) return '已转存'
   if (n.skipped) return '已跳过'
   if (n.relay) return '兜底传输中'
-  if (n.transferError) return '传输失败'
+  if (n.transferError) return `失败 · ${briefError(n.transferError)}`
   if (n.state === 'run') return '验证中'
   if (n.reuse === true) return '可秒传'
   if (n.reuse === false) return '不可秒传'
   return '待试探'
+}
+
+// 标签上直接显示简短原因；title 提供完整错误（可能很长）。
+const briefError = (msg) => {
+  const text = String(msg || '').trim()
+  if (!text) return '传输失败'
+  return text.length > 22 ? text.slice(0, 22) + '…' : text
+}
+
+const statusTitle = (n) => {
+  if (n.transferError) return `失败原因：${n.transferError}`
+  return ''
 }
 </script>
 
@@ -116,7 +128,7 @@ const statusText = (n) => {
 .tag.run { color: #d97706; background: #fef3c7; }
 .tag.done { color: #16a34a; background: #dcfce7; }
 .tag.skipped { color: #64748b; background: #e2e8f0; }
-.tag.error { color: #dc2626; background: #fee2e2; }
+.tag.error { color: #dc2626; background: #fee2e2; max-width: 190px; overflow: hidden; text-overflow: ellipsis; }
 .tag.pending { color: #64748b; background: #f1f5f9; }
 
 :global(:root[data-skin="brutal"] .cross-transfer) .tnode,

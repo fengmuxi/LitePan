@@ -673,6 +673,9 @@ function buildRelayNodeRow(node: UploadTaskTreeNode): PanelRow {
   const representative = tasks[0];
   const badge = getRelayTaskDriverBadge(representative);
   const failed = tasks.filter((task) => relayStateOf(task) === "failed").length;
+  // 聚合行默认只显示「N 个失败」，把首个失败原因带出来，避免用户逐个子任务去找。
+  const firstFailure = tasks.find((task) => relayStateOf(task) === "failed" && String(task.error || "").trim());
+  const failureReason = firstFailure ? String(firstFailure.error).trim() : "";
   const totalBytes = tasks.reduce((sum, task) => sum + Math.max(0, Number(task.total_bytes || 0)), 0);
   const downloaded = tasks.reduce((sum, task) => sum + Math.max(0, Number(task.downloaded_bytes || 0)), 0);
   const fallbackProgress = tasks.reduce((sum, task) => sum + clampProgress(task.progress || 0), 0) / Math.max(1, tasks.length);
@@ -686,7 +689,9 @@ function buildRelayNodeRow(node: UploadTaskTreeNode): PanelRow {
     name: node.name,
     source: representative.source_account_name || "源盘",
     status: state === "failed" ? `下载失败 ${failed} 个` : `正在下载 ${tasks.length} 个文件`,
-    statusDetail: `${tasks.length} 个文件${failed > 0 ? ` · ${failed} 个失败` : ""}`,
+    statusDetail: failureReason
+      ? `${tasks.length} 个文件 · ${failed} 个失败 · ${failureReason}`
+      : `${tasks.length} 个文件${failed > 0 ? ` · ${failed} 个失败` : ""}`,
     statusClass: state === "failed" ? "failed" : "downloading",
     tail: speed > 0 ? `${formatSize(speed)}/s` : "---",
     tailActive: speed > 0,
