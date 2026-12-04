@@ -394,8 +394,14 @@ func (s *Service) EnsureAdminAccess(ctx context.Context, r *http.Request, sess *
 	if sess == nil || !sess.IsAdmin {
 		return domain.Errorf(domain.CodeAdminAuthRequired, "需要管理员权限")
 	}
-	if isWriteMethod(r.Method) && !security.RequestOriginAllowed(r, nil) {
-		return domain.Errorf(domain.CodePermissionDenied, "请求来源不受信任，请从受信任的后台页面重新登录后再试")
+	if isWriteMethod(r.Method) {
+		// 后台「信任的跨域来源」与 LITEPAN_CORS_ORIGINS 并列生效；
+		// 用户配置在前，通配子域名（如 https://*.fnnas.com）即可覆盖 FN Connect 等网关转发场景。
+		allowed := security.ParseTrustedOrigins(s.trustedOriginsRaw(ctx))
+		allowed = append(allowed, security.AllowedCORSOrigins()...)
+		if !security.RequestOriginAllowed(r, allowed) {
+			return domain.Errorf(domain.CodePermissionDenied, "请求来源不受信任，请从受信任的后台页面重新登录后再试")
+		}
 	}
 	path := r.URL.Path
 	if _, exempt := passwordChangeExemptPaths[path]; exempt {
@@ -745,6 +751,16 @@ func (s *Service) configString(ctx context.Context, key, fallback string) string
 		return fallback
 	}
 	return strings.TrimSpace(v)
+}
+
+// trustedOriginsRaw 每次直接读 configs 表，绕过 configValue 的一次性快照缓存：
+// 该项要求后台修改后即时生效，而写请求频率低，直查单行的成本可忽略。
+func (s *Service) trustedOriginsRaw(ctx context.Context) string {
+	value, ok, err := s.configs.Get(ctx, domain.SettingTrustedOrigins)
+	if err != nil || !ok {
+		return ""
+	}
+	return strings.TrimSpace(value)
 }
 
 func (s *Service) configInt(ctx context.Context, key string, fallback int) int {

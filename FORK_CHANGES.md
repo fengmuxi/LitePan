@@ -40,6 +40,7 @@ git push origin fengmuxi
 | 2026-12-04 | `internal/upload/temp.go`、`persist.go`、`manager.go` | 修复 | A：失败/取消任务临时文件按 `failed_temp_retention_days`（默认 7 天）回收；B：`restoreTasks` 失败时跳过启动全量清理，避免误删 | 失败文件永久占用磁盘；DB 恢复失败时启动清理会删掉仍被引用的文件 | 未提交 | 待观察 |
 | 2026-12-04 | `web/build/rtf-slim.ts` | 修复 | Windows 下 `fileURLToPath` 返回反斜杠路径，rolldown 的 `load` id 是正斜杠，导致 rtf.js 类型补丁钩子从未生效、构建失败；统一为正斜杠后比较 | 本地 `npm run build` 无法产出内嵌前端产物 | 未提交 | 可收敛（上游仅在 Windows 构建时受影响） |
 | 2026-12-04 | `web/src/components/admin/*`、`web/src/components/upload/TaskPanel.vue` | 修复 | 跨盘任务失败原因可见：错误摘要直接显示在标签、秒传失败保留 error、聚合文件夹行带首个失败原因 | 失败原因只存在 hover title 或被主动删除，用户无法排障 | 未提交 | 待观察 |
+| 2026-12-04 | `pkg/security/origin.go`、`internal/adminauth/service.go`、`internal/settings/registry.go`、`internal/domain/settings.go` | 功能 | 新增后台设置「信任的跨域来源」（`trusted_cors_origins`，支持 `https://*.example.com` 通配子域名），写请求的 Origin 校验合并用户配置；该项绕过 adminauth 配置快照缓存、每次直查 configs 表 | FN Connect 等网关转发场景 Origin 与 Host 不一致，跨盘传输等写操作被 403，此前只能靠环境变量且不支持通配 | 未提交 | 待观察 |
 
 **「可收敛？」怎么判断**：每次同步时问一句——上游是不是已经用另一种方式修了同一个问题？如果是，**删掉自己的补丁，别合并它**。这是防止技术债累积的关键动作，比解冲突本身更重要。
 

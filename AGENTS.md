@@ -116,6 +116,7 @@ npm run test:upload   # 前端上传分发器单测
 | 手动配置 | WebDAV、OpenList、LocalFs | 用户填地址与账号密码 | 对应 `config.go` 的 Addition 无 OAuth 字段 |
 
 - OAuth 代理地址默认值在 `internal/domain/settings.go` 的 `DefaultOAuthServerURL`；`oauth_server_url` 是**运行时设置**（`settings/registry.go`），留空或无效地址回落默认值，本地调试可填 `http://127.0.0.1:8000`。前端「自动获取 Token」由 `internal/api/oauth.go` 转发到 `<base>/api/oauth/start` 与 `/status`。
+- 写请求（POST/PUT/PATCH/DELETE）过 `EnsureAdminAccess` 时做同源 CSRF 校验（`pkg/security/origin.go`）：同源请求（本机 / 局域网 IP / 域名直访）天然放行；经 FN Connect 等网关转发时 Origin 与后端 Host 不一致会被 403。后台「信任的跨域来源」（`trusted_cors_origins`）支持 `https://*.example.com` 通配子域名，与环境变量 `LITEPAN_CORS_ORIGINS` 并列生效，且**每次直查 configs 表不走 adminauth 的快照缓存**，改完即生效。
 - **本地打包不需要配置任何 OAuth client_secret**——密钥保留在授权服务端，代码里只有注册名。
 - 三个身份标识不能随意改，否则 A 类驱动的授权会失效：
   1. 默认 UA `LitePan/v0.5.8-Beta`（`internal/httpx/user_agent.go`），授权服务端据此识别官方转发；

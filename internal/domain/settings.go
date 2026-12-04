@@ -8,6 +8,8 @@ import (
 const (
 	SettingOAuthServerURL = "oauth_server_url"
 
+	SettingTrustedOrigins = "trusted_cors_origins"
+
 	DefaultOAuthServerURL = "https://oauth.litepan.top"
 )
 

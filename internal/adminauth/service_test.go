@@ -521,3 +521,29 @@ func TestTemporaryPasswordCannotUseBootstrapRestoreEndpoints(t *testing.T) {
 		t.Fatal("temporary password session must not use bootstrap restore endpoints")
 	}
 }
+
+// FN Connect 等网关转发场景：浏览器 Origin 是 https 中转域名，请求经网关
+// 转发后 Host 仍是内网地址，同源校验失败；配置信任来源后应放行。
+func TestTrustedOriginsAllowGatewayForwardedWrites(t *testing.T) {
+	svc, configs, ctx := newTestAuth(t)
+	sess := &Session{IsAdmin: true, Username: "admin"}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/cross-transfer/execute", nil)
+	req.Header.Set("Origin", "https://abc123.fnnas.com")
+	if err := svc.EnsureAdminAccess(ctx, req, sess); err == nil {
+		t.Fatal("gateway-forwarded origin must be rejected before any config")
+	}
+
+	if err := configs.Set(ctx, domain.SettingTrustedOrigins, "https://*.fnnas.com"); err != nil {
+		t.Fatalf("set trusted origins: %v", err)
+	}
+	if err := svc.EnsureAdminAccess(ctx, req, sess); err != nil {
+		t.Fatalf("wildcard trusted origin should allow the request: %v", err)
+	}
+
+	other := httptest.NewRequest(http.MethodPost, "/api/cross-transfer/execute", nil)
+	other.Header.Set("Origin", "https://evil.example.com")
+	if err := svc.EnsureAdminAccess(ctx, other, sess); err == nil {
+		t.Fatal("unrelated origin must stay rejected")
+	}
+}

@@ -7,6 +7,7 @@ import "litepan/internal/domain"
 // 设置键。oauth 复用 domain 常量，保证与驱动层读取一致。
 const (
 	KeyOAuthServerURL              = domain.SettingOAuthServerURL
+	KeyTrustedOrigins              = domain.SettingTrustedOrigins
 	KeyCacheEnabled                = "cache_enabled"
 	KeyCacheTTL                    = "cache_ttl"
 	KeyCacheMaxItems               = "cache_max_items"
@@ -301,6 +302,14 @@ func defaultSpecs() []Spec {
 			Description: "添加账号时「自动获取 Token」经此服务转发。留空或无效地址将回落默认值。本地调试可填 http://127.0.0.1:8000。",
 			Default:     domain.DefaultOAuthServerURL,
 			normalize:   domain.NormalizeOAuthServerURL,
+		},
+		{
+			Key:      KeyTrustedOrigins,
+			Type:     TypeString,
+			Category: "system",
+			Label:    "信任的跨域来源",
+			Description: "允许向后台发起保存/传输等写请求的跨域来源，逗号分隔，支持 https://*.example.com 通配子域名；留空时仅允许与访问地址同源的请求。适用于 FN Connect 等经网关转发的远程访问：填写中转域名即可远程使用跨盘传输等写操作。",
+			Default:  "",
 		},
 		{
 			Key:     KeyLogErrorAckAt,

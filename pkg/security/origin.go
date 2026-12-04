@@ -50,11 +50,68 @@ func RequestOriginAllowed(r *http.Request, allowed []string) bool {
 		allowed = AllowedCORSOrigins()
 	}
 	for _, item := range allowed {
-		if requestOrigin == normalizeOrigin(item) {
+		if OriginMatchesPattern(normalizeOrigin(item), requestOrigin) {
 			return true
 		}
 	}
 	return false
+}
+
+// OriginMatchesPattern 判断 origin 是否命中 pattern，供后台配置的信任来源使用。
+// 支持两种形式：
+//   - 精确来源：https://a.example.com
+//   - 通配子域名：https://*.example.com，匹配该域名的任意子域名（含多级），
+//     但不匹配裸域名本身；通配只允许出现在 host 首段，避免歧义。
+func OriginMatchesPattern(pattern, origin string) bool {
+	if pattern == "" || origin == "" {
+		return false
+	}
+	if pattern == origin {
+		return true
+	}
+	patternScheme, patternHost, ok := splitSchemeHost(pattern)
+	if !ok {
+		return false
+	}
+	originScheme, originHost, ok := splitSchemeHost(origin)
+	if !ok || originScheme != patternScheme {
+		return false
+	}
+	if !strings.HasPrefix(patternHost, "*.") {
+		return false
+	}
+	suffix := patternHost[1:] // ".example.com"
+	return strings.HasSuffix(originHost, suffix) && len(originHost) > len(suffix)
+}
+
+// splitSchemeHost 拆出小写的 scheme 与 host，仅接受 http/https。
+func splitSchemeHost(value string) (scheme, host string, ok bool) {
+	index := strings.Index(value, "://")
+	if index <= 0 {
+		return "", "", false
+	}
+	scheme = strings.ToLower(value[:index])
+	host = strings.ToLower(value[index+3:])
+	if (scheme != "http" && scheme != "https") || host == "" {
+		return "", "", false
+	}
+	return scheme, host, true
+}
+
+// ParseTrustedOrigins 解析后台配置的信任来源，逗号 / 分号 / 换行均可作分隔符。
+// 规范化失败的条目直接丢弃，调用方拿到的列表已可安全参与匹配。
+func ParseTrustedOrigins(raw string) []string {
+	out := make([]string, 0)
+	for _, item := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == '\n' || r == '\r'
+	}) {
+		normalized := normalizeOrigin(item)
+		if normalized == "" {
+			continue
+		}
+		out = append(out, normalized)
+	}
+	return out
 }
 
 func requestOrigin(r *http.Request) string {
