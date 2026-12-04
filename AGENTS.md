@@ -105,6 +105,24 @@ npm run test:upload   # 前端上传分发器单测
 - `Config.Addition` 指向配置结构，注册表用反射生成 `FieldSchema` 供前端动态渲染表单；字段 tag 支持 `form:"full"`、`form:"pair=xxx"`。
 - `drivers/115/` 被 `.gitignore` 排除、不入库，但其空导入保留在 `all.go` 中（注释有说明）。
 
+### 授权路径（改驱动前必读）
+
+授权并非全部走统一授权服务器，实际分三类：
+
+| 类别 | 驱动 | Token 来源 | 代码证据 |
+|---|---|---|---|
+| OAuth 代理 | 115_Open、123_Open、Baidu_Open、OneDrive | `https://oauth.litepan.top` | 四个驱动有 `OAuthName`；refresh 请求体仅 `driver_type` + `refresh_token`，无 client_secret |
+| 直连官方 | 139Cloud、189Cloud、Quark、Guangya | 扫码 / 设备码直连网盘 API | `Quark/qrlogin.go` 直连 `su.quark.cn`；`189Cloud/transport.go` 硬编码 `appID` |
+| 手动配置 | WebDAV、OpenList、LocalFs | 用户填地址与账号密码 | 对应 `config.go` 的 Addition 无 OAuth 字段 |
+
+- OAuth 代理地址默认值在 `internal/domain/settings.go` 的 `DefaultOAuthServerURL`；`oauth_server_url` 是**运行时设置**（`settings/registry.go`），留空或无效地址回落默认值，本地调试可填 `http://127.0.0.1:8000`。前端「自动获取 Token」由 `internal/api/oauth.go` 转发到 `<base>/api/oauth/start` 与 `/status`。
+- **本地打包不需要配置任何 OAuth client_secret**——密钥保留在授权服务端，代码里只有注册名。
+- 三个身份标识不能随意改，否则 A 类驱动的授权会失效：
+  1. 默认 UA `LitePan/v0.5.8-Beta`（`internal/httpx/user_agent.go`），授权服务端据此识别官方转发；
+  2. `driver.OAuthName()` 映射的中文注册名（如 `123云盘Open`，见各驱动 `driver.go`），须与授权服务端注册一致；
+  3. `web/src/version.ts` 的品牌版本，需与 UA 保持一致。
+- `pkg/secretkey/key.go` 首次启动自动生成 `<DataDir>/secret.key`，用于管理会话签名、2FA 加密、API Key / STRM token 签名；**它不是 OAuth 密钥**，但必须随 data 目录一起备份，丢失会导致已加密数据无法解密。可用 `LITEPAN_SECRET_KEY` 显式指定。
+
 ### API
 - 路由**集中注册**在 `internal/api/router.go` 的 `r.Route("/api", ...)` 内；handler 按功能放在同目录的独立文件里。
 - 统一响应 `api.Resp`：`{ success, data?, message, error_type?, details?, timestamp }`。成功用 `writeOK`，失败用 `writeErr`。
@@ -138,7 +156,7 @@ make test
 cd web && npm run type-check && npm run build
 ```
 
-涉及前端改动时确认 `internal/api/web` 产物已更新；涉及驱动改动时确认 `drivers/all.go` 已包含新驱动；涉及 schema 改动时确认新增了迁移文件；涉及后台服务时确认 `Run`/`Shutdown` 双向接入。
+涉及前端改动时确认 `internal/api/web` 产物已更新；涉及驱动改动时确认 `drivers/all.go` 已包含新驱动；涉及 schema 改动时确认新增了迁移文件；涉及后台服务时确认 `Run`/`Shutdown` 双向接入；涉及 OAuth 类驱动时确认 UA、中文注册名、前端品牌版本三处身份标识未被改动。
 
 ## 9. Fork 同步工作流（fengmuxi 分支）
 
