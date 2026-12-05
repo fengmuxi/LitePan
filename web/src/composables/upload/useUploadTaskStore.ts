@@ -5,7 +5,9 @@ import type { LocalUploadPayload, UploadTaskDeps } from "@/composables/upload/up
 
 const LOCAL_UPLOAD_SESSION_KEY = "litepan.local-upload-tasks";
 
-type PersistedLocalUploadTask = Pick<
+  const REMOTE_RESUME_QUEUE_KEY = "litepan.remote-resume-queue";
+
+  type PersistedLocalUploadTask = Pick<
   UploadTask,
   "task_id" | "batch_id" | "batch_name" | "batch_placeholder" | "account_id" | "account_name" | "file_name" | "rel_path" | "rel_dir" | "target_path" | "target_display_path" | "status" | "progress" | "uploaded_bytes" | "total_bytes" | "message" | "error"
 >;
@@ -305,6 +307,36 @@ export function useUploadTaskStore(deps: UploadTaskDeps) {
     folderUploadRefreshPending = true;
   }
 
+  // 排队恢复队列持久化：刷新页面后"等待继续"的标记不再丢失，
+  // 下一次 fetchUploadTasks 会触发调度器按队列继续激活。
+  function persistRemoteResumeQueue() {
+    if (typeof window === "undefined") return;
+    const ids = [...pendingRemoteResumeTaskIds];
+    if (ids.length) window.sessionStorage.setItem(REMOTE_RESUME_QUEUE_KEY, JSON.stringify(ids));
+    else window.sessionStorage.removeItem(REMOTE_RESUME_QUEUE_KEY);
+  }
+
+  function queueRemoteResume(taskId: string) {
+    pendingRemoteResumeTaskIds.add(String(taskId));
+    persistRemoteResumeQueue();
+  }
+
+  function unqueueRemoteResume(taskId: string) {
+    if (pendingRemoteResumeTaskIds.delete(String(taskId))) persistRemoteResumeQueue();
+  }
+
+  function restoreRemoteResumeQueue() {
+    if (typeof window === "undefined") return;
+    const raw = window.sessionStorage.getItem(REMOTE_RESUME_QUEUE_KEY);
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw) as string[];
+      for (const id of parsed) pendingRemoteResumeTaskIds.add(String(id));
+    } catch {
+      window.sessionStorage.removeItem(REMOTE_RESUME_QUEUE_KEY);
+    }
+  }
+
   function consumeFolderUploadRefreshPending() {
     const pending = folderUploadRefreshPending;
     folderUploadRefreshPending = false;
@@ -323,6 +355,9 @@ export function useUploadTaskStore(deps: UploadTaskDeps) {
     pausedLocalUploadTaskIds,
     localDispatchingTaskIds,
     pendingRemoteResumeTaskIds,
+    queueRemoteResume,
+    unqueueRemoteResume,
+    restoreRemoteResumeQueue,
     hiddenUploadTaskKeys,
     relayTasks,
     pendingDirRefreshBatches,

@@ -111,7 +111,7 @@ export function useUploadBatchActions(ctx: UploadActionsCtx, closePanel: () => v
       return;
     }
     if (isQueuedRemoteResumeTask(task)) {
-      store.pendingRemoteResumeTaskIds.delete(String(task.task_id));
+      store.unqueueRemoteResume(String(task.task_id));
       store.patchRemoteUploadTask(task.task_id, { status: "paused", message: getPausedMessage(task), error: "" });
       // 排队标记是纯前端状态：调度器可能已经发出 resume，后端任务或许已在运行。
       // 必须同步调用后端暂停，否则 SSE 会把运行状态推回来，与本地 paused 反复拉锯。
@@ -124,7 +124,7 @@ export function useUploadBatchActions(ctx: UploadActionsCtx, closePanel: () => v
       return;
     }
     try {
-      store.pendingRemoteResumeTaskIds.delete(String(task.task_id));
+      store.unqueueRemoteResume(String(task.task_id));
       store.patchRemoteUploadTask(task.task_id, { status: "paused", message: getPausedMessage(task), error: "" });
       await uploadApi.pauseTask(task.task_id);
       await stream.fetchUploadTasks();
@@ -152,7 +152,7 @@ export function useUploadBatchActions(ctx: UploadActionsCtx, closePanel: () => v
       void dispatcher.startUploadTaskScheduler();
       return;
     }
-    store.pendingRemoteResumeTaskIds.add(String(task.task_id));
+    store.queueRemoteResume(String(task.task_id));
     store.patchRemoteUploadTask(task.task_id, {
       status: "pending",
       message: getPendingResumeMessage(task),
@@ -179,7 +179,7 @@ export function useUploadBatchActions(ctx: UploadActionsCtx, closePanel: () => v
         await pauseUploadTask(task, true);
         continue;
       }
-      store.pendingRemoteResumeTaskIds.delete(String(task.task_id));
+      store.unqueueRemoteResume(String(task.task_id));
       store.patchRemoteUploadTask(task.task_id, { status: "paused", message: getPausedMessage(task), error: "" });
       remote.push(task);
     }

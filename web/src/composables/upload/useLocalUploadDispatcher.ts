@@ -157,12 +157,12 @@ export function useLocalUploadDispatcher(
       });
       return true;
     }
-    store.pendingRemoteResumeTaskIds.delete(String(task.task_id));
+    store.unqueueRemoteResume(String(task.task_id));
     void uploadApi
       .resumeTask(task.task_id)
       .then(() => stream.fetchUploadTasks())
       .catch((e) => {
-        store.pendingRemoteResumeTaskIds.add(String(task.task_id));
+        store.queueRemoteResume(String(task.task_id));
         store.patchRemoteUploadTask(task.task_id, {
           message: getApiErrorMessage(e, "继续上传任务失败"),
         });

@@ -23,6 +23,7 @@ export type { UploadTaskDeps as Deps } from "@/composables/upload/uploadTaskType
 export function useUploadTasks(deps: UploadTaskDeps) {
   const store = useUploadTaskStore(deps);
   store.restoreLocalUploadTasks();
+  store.restoreRemoteResumeQueue();
 
   function kickUploadTaskPolling() {
     stream.bumpKeepPolling();
