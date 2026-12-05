@@ -18,14 +18,16 @@ type VisibleDeleteTarget = {
 export function useUploadBatchActions(ctx: UploadActionsCtx, closePanel: () => void) {
   const { deps, store, stream, dispatcher } = ctx;
 
+  // 文案与后端对齐（upload/types.go pausedMessage、lifecycle.go Resume）：
+  // 乐观更新若与 SSE 推回的文案不一致，每次操作状态文字都会闪变两次。
   function getPendingResumeMessage(task: UploadTask) {
-    if (task.source_type === "cross_transfer" && task.phase === "downloading") return "等待下载";
+    if (task.source_type === "cross_transfer" && task.phase === "downloading") return "准备继续源盘下载";
     return "等待上传";
   }
 
   function getPausedMessage(task: UploadTask) {
-    if (task.source_type === "cross_transfer" && task.phase === "downloading") return "已暂停";
-    return "上传已暂停";
+    if (task.source_type !== "cross_transfer") return "上传已暂停";
+    return task.phase === "downloading" ? "源盘下载已暂停" : "目标盘上传已暂停";
   }
 
   function isQueuedRemoteResumeTask(task: UploadTask) {
@@ -111,6 +113,14 @@ export function useUploadBatchActions(ctx: UploadActionsCtx, closePanel: () => v
     if (isQueuedRemoteResumeTask(task)) {
       store.pendingRemoteResumeTaskIds.delete(String(task.task_id));
       store.patchRemoteUploadTask(task.task_id, { status: "paused", message: getPausedMessage(task), error: "" });
+      // 排队标记是纯前端状态：调度器可能已经发出 resume，后端任务或许已在运行。
+      // 必须同步调用后端暂停，否则 SSE 会把运行状态推回来，与本地 paused 反复拉锯。
+      try {
+        await uploadApi.batchPause([task.task_id]);
+        await stream.fetchUploadTasks();
+      } catch {
+        await stream.fetchUploadTasks();
+      }
       return;
     }
     try {

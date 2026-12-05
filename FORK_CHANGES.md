@@ -41,6 +41,7 @@ git push origin fengmuxi
 | 2026-12-04 | `web/build/rtf-slim.ts` | 修复 | Windows 下 `fileURLToPath` 返回反斜杠路径，rolldown 的 `load` id 是正斜杠，导致 rtf.js 类型补丁钩子从未生效、构建失败；统一为正斜杠后比较 | 本地 `npm run build` 无法产出内嵌前端产物 | 未提交 | 可收敛（上游仅在 Windows 构建时受影响） |
 | 2026-12-04 | `web/src/components/admin/*`、`web/src/components/upload/TaskPanel.vue` | 修复 | 跨盘任务失败原因可见：错误摘要直接显示在标签、秒传失败保留 error、聚合文件夹行带首个失败原因 | 失败原因只存在 hover title 或被主动删除，用户无法排障 | 未提交 | 待观察 |
 | 2026-12-04 | `pkg/security/origin.go`、`internal/adminauth/service.go`、`internal/settings/registry.go`、`internal/domain/settings.go` | 功能 | 新增后台设置「信任的跨域来源」（`trusted_cors_origins`，支持 `https://*.example.com` 通配子域名），写请求的 Origin 校验合并用户配置；该项绕过 adminauth 配置快照缓存、每次直查 configs 表 | FN Connect 等网关转发场景 Origin 与 Host 不一致，跨盘传输等写操作被 403，此前只能靠环境变量且不支持通配 | 未提交 | 待观察 |
+| 2026-12-05 | `web/src/components/upload/TaskPanel.vue`、`web/src/composables/upload/useUploadBatchActions.ts` | 修复 | 任务列表闪动四联修复：① 排序去抖（`taskOrder`/`relayTaskOrder` 弃用 `updated_at`，改用 `queue_order`/`created_at`）；② 暂停排队中任务同步调后端 `batchPause`（消除乐观 paused 被 SSE 运行状态反复覆盖的拉锯）；③ 恢复/暂停文案与后端统一；④ 调度器候选过滤已天然覆盖排队取消场景（复查确认，无需改码） | 排序值含高频刷新的 `updated_at` + 乐观更新与后端广播竞争，导致开始/暂停任务时列表持续跳动、数据反复变化 | 未提交 | 待观察 |
 
 **「可收敛？」怎么判断**：每次同步时问一句——上游是不是已经用另一种方式修了同一个问题？如果是，**删掉自己的补丁，别合并它**。这是防止技术债累积的关键动作，比解冲突本身更重要。
 

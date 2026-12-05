@@ -1218,32 +1218,26 @@ function preciseUploadProgress(task: UploadTask) {
 }
 
 function taskOrder(task: UploadTask) {
-  const displayStatus = uploadDisplayStatus(task);
   const rank = uploadStatusRank(task);
   const order = Number(task.queue_order || 0);
-  const created = Number(task.created_at || 0);
-  const updated = Number(task.updated_at || created || 0);
+  const stable = order > 0 ? order : Number(task.created_at || 0);
+  // 排序只用稳定字段（queue_order/created_at）：updated_at 随每次进度广播刷新，
+  // 会让行位置在全列表频繁重排。等待继续的任务取负值保持"最近恢复的先调度"。
   if (uploadResumePending(task)) {
-    return rank * 1_000_000_000_000 - updated;
+    return rank * 1_000_000_000_000 - stable;
   }
-  if (displayStatus === "paused") {
-    return rank * 1_000_000_000_000 + updated;
-  }
-  return rank * 1_000_000_000_000 + (order > 0 ? order : created);
+  return rank * 1_000_000_000_000 + stable;
 }
 
 function relayTaskOrder(task: any) {
   const rank = relayStatusRank(task);
   const order = Number(task.queue_order || 0);
-  const created = Number(task.created_at || 0);
-  const updated = Number(task.updated_at || created || 0);
+  const stable = order > 0 ? order : Number(task.created_at || 0);
+  // 与 taskOrder 同理：禁用 updated_at，消除跨盘任务进度广播引发的重排闪动。
   if (relayResumePending(task)) {
-    return rank * 1_000_000_000_000 - updated;
+    return rank * 1_000_000_000_000 - stable;
   }
-  if (relayDisplayStatus(task) === "paused") {
-    return rank * 1_000_000_000_000 + updated;
-  }
-  return rank * 1_000_000_000_000 + (order > 0 ? order : created);
+  return rank * 1_000_000_000_000 + stable;
 }
 
 function offlineTaskOrder(task: any) {
