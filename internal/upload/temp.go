@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -165,13 +166,18 @@ func (m *Manager) StartTempCleanup(ctx context.Context) {
 // calibrateTempReserved 在服务启动时按磁盘上真实存在的临时文件校准预扣量。
 // 用实际文件大小而非 Task.TotalBytes：重启时文件可能只下载了一部分，
 // 且 TotalBytes 在下载完成后会被源文件真实大小覆盖。
+// 只统计跨盘中转文件：server_local 等类型的 localPath 是用户源文件，计入会虚占配额。
 func (m *Manager) calibrateTempReserved() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.tempReservedBytes = 0
+	tempRoot := filepath.Clean(m.TempDir()) + string(os.PathSeparator)
 	for _, st := range m.tasks {
 		st.tempReserved = 0
-		if st.localPath == "" {
+		if st.SourceType != SourceTypeCrossTransfer || st.localPath == "" {
+			continue
+		}
+		if !strings.HasPrefix(filepath.Clean(st.localPath)+string(os.PathSeparator), tempRoot) {
 			continue
 		}
 		info, err := os.Stat(st.localPath)
@@ -192,10 +198,13 @@ func (m *Manager) initTempCleanup() {
 
 // CleanupExpiredFailedTemp 回收失败或已取消任务的过期临时文件并释放配额。
 // 暂停中的任务不受影响：用户可能只是在长时间等待后恢复。
+// 只处理跨盘中转文件：server_local 等类型的 localPath 是用户源文件，
+// 删除它们等同于丢失用户数据（delete.go 的 keep 语义必须同样适用于过期回收）。
 func (m *Manager) CleanupExpiredFailedTemp(ctx context.Context, retention time.Duration) int {
 	if retention <= 0 {
 		return 0
 	}
+	tempRoot := filepath.Clean(m.TempDir()) + string(os.PathSeparator)
 	m.mu.Lock()
 	var expired []struct {
 		taskID string
@@ -203,10 +212,16 @@ func (m *Manager) CleanupExpiredFailedTemp(ctx context.Context, retention time.D
 		size   int64
 	}
 	for _, st := range m.tasks {
+		if st.SourceType != SourceTypeCrossTransfer {
+			continue
+		}
 		if st.Status != StatusFailed && st.Status != StatusCanceled {
 			continue
 		}
 		if st.localPath == "" {
+			continue
+		}
+		if !strings.HasPrefix(filepath.Clean(st.localPath)+string(os.PathSeparator), tempRoot) {
 			continue
 		}
 		idle := time.Since(time.Unix(int64(st.UpdatedAt), 0))

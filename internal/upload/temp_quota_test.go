@@ -109,15 +109,17 @@ func TestCleanupExpiredFailedTemp(t *testing.T) {
 	m := NewManager(Options{DataDir: dir})
 	defer m.runCancel()
 
-	oldPath := filepath.Join(dir, "old.bin")
+	tempDir := filepath.Join(dir, "upload_tasks")
+	_ = os.MkdirAll(tempDir, 0o755)
+	oldPath := filepath.Join(tempDir, "old.bin")
 	if err := os.WriteFile(oldPath, []byte("123456"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	freshPath := filepath.Join(dir, "fresh.bin")
+	freshPath := filepath.Join(tempDir, "fresh.bin")
 	if err := os.WriteFile(freshPath, []byte("abcdef"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	pausedPath := filepath.Join(dir, "paused.bin")
+	pausedPath := filepath.Join(tempDir, "paused.bin")
 	if err := os.WriteFile(pausedPath, []byte("xyz"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +165,9 @@ func TestCalibrateTempReserved(t *testing.T) {
 	m.tempQuotaBytes = 1000
 	defer m.runCancel()
 
-	path := filepath.Join(dir, "partial.bin")
+	tempDir := filepath.Join(dir, "upload_tasks")
+	_ = os.MkdirAll(tempDir, 0o755)
+	path := filepath.Join(tempDir, "partial.bin")
 	if err := os.WriteFile(path, []byte("12345"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -178,6 +182,49 @@ func TestCalibrateTempReserved(t *testing.T) {
 	}
 	if got := m.tasks["t"].tempReserved; got != 5 {
 		t.Fatalf("task reserved=%d, want 5", got)
+	}
+}
+
+// 用户源文件绝不能被过期回收，也不能计入配额：server_local 的 localPath
+// 指向用户指定的本机文件，删除等同于数据丢失（与 delete.go 的 keep 语义一致）。
+func TestExpiredCleanupNeverTouchesUserSourceFiles(t *testing.T) {
+	dir := t.TempDir()
+	m := NewManager(Options{DataDir: dir})
+	defer m.runCancel()
+
+	userFile := filepath.Join(dir, "user-source.mkv")  // 故意放 dataDir 根：server_local 源文件不在 upload_tasks 下
+	if err := os.WriteFile(userFile, []byte("USER DATA"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	relayFile := filepath.Join(dir, "upload_tasks", "relay.bin")
+	_ = os.MkdirAll(filepath.Dir(relayFile), 0o755)
+	if err := os.WriteFile(relayFile, []byte("relay"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-30 * 24 * time.Hour)
+	m.tasks["user"] = &taskState{
+		Task:      Task{TaskID: "user", Status: StatusFailed, TotalBytes: 9, UpdatedAt: timeToFloat(old), SourceType: SourceTypeServerLocal},
+		localPath: userFile,
+	}
+	m.tasks["relay"] = &taskState{
+		Task:      Task{TaskID: "relay", Status: StatusFailed, TotalBytes: 5, UpdatedAt: timeToFloat(old), SourceType: SourceTypeCrossTransfer},
+		localPath: relayFile,
+	}
+
+	if n := m.CleanupExpiredFailedTemp(context.Background(), 7*24*time.Hour); n != 1 {
+		t.Fatalf("cleaned=%d, want 1 (relay only)", n)
+	}
+	if _, err := os.Stat(userFile); err != nil {
+		t.Fatalf("user source file must never be removed, err=%v", err)
+	}
+	if _, err := os.Stat(relayFile); !os.IsNotExist(err) {
+		t.Fatalf("relay temp file should be removed, err=%v", err)
+	}
+
+	// 校准同样只统计跨盘中转文件，否则用户源文件大小会虚占配额。
+	m.calibrateTempReserved()
+	if got := m.tempReservedBytes; got != 0 {
+		t.Fatalf("calibrated reserved=%d, want 0 (relay file removed, user file excluded)", got)
 	}
 }
 
