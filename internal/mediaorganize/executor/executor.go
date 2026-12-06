@@ -147,6 +147,27 @@ func (e *Executor) Apply() (map[string]any, error) {
 	}, nil
 }
 
+// FinalizeEmptyDirCleanup 在文件动作与 relay 任务全部结束后重试一次源端空目录清理。
+// 首次清理可能因网盘列目录最终一致性、跨盘上传/删源时序而看到“非空”并跳过；
+// 这里按依赖顺序再兜底一次，仍非空则继续跳过，避免误删正在使用的目录。
+func (e *Executor) FinalizeEmptyDirCleanup() int {
+	if e == nil || e.files == nil {
+		return 0
+	}
+	removed := 0
+	for _, action := range e.topoSort() {
+		if action.Kind != moplan.ActionKindDeleteEmptyDir || action.Status == "done" {
+			continue
+		}
+		err := e.execDeleteEmptyDir(action)
+		e.finishAction(action, err, "delete_empty_dir_finalize")
+		if err == nil && action.Status == "done" {
+			removed++
+		}
+	}
+	return removed
+}
+
 func (e *Executor) finishAction(action *moplan.PlanAction, err error, label string) {
 	action.ExecutedAt = nowStr()
 	if err != nil {

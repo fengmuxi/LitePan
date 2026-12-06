@@ -182,6 +182,11 @@ func (a executorAdapter) Apply(
 			})
 		}
 	}
+	if err == nil {
+		if removed := ex.FinalizeEmptyDirCleanup(); removed > 0 {
+			logFn(fmt.Sprintf("[MediaOrganize] 任务 %s 收尾清理空目录 %d 个", taskID, removed))
+		}
+	}
 	if err != nil && strings.Contains(err.Error(), "stopped") {
 		return mediaorganize.ErrTaskAborted
 	}

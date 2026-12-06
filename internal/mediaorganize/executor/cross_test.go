@@ -156,6 +156,44 @@ func TestCrossRelayDefersEmptyDirCleanup(t *testing.T) {
 	}
 }
 
+func TestFinalizeEmptyDirCleanupAfterRelay(t *testing.T) {
+	fs := &mockExecFS{dirs: map[string][]domain.FileItem{
+		"src-dir":    {{ID: "f1", Name: "old.mkv"}},
+		"src-parent": {{ID: "src-dir", Name: "season", IsDir: true}},
+		"busy-dir":   {{ID: "f2", Name: "still-here.mkv"}},
+	}}
+	xfer := &mockCrossTransfer{oneResults: []executor.TransferOutcome{{Mode: "relay", RelayTaskID: "relay-1"}}}
+	plan := crossPlan(
+		moplan.PlanAction{
+			ID: "a1", Kind: moplan.ActionKindRelocate, SourceID: "f1", SourceName: "old.mkv",
+			SourceParentID: "src-dir", TargetParentID: "dst-parent", TargetName: "new.mkv",
+		},
+		moplan.PlanAction{
+			ID: "d1", Kind: moplan.ActionKindDeleteEmptyDir, SourceID: "src-dir",
+			SourceName: "season", SourceParentID: "src-parent",
+		},
+		moplan.PlanAction{
+			ID: "d2", Kind: moplan.ActionKindDeleteEmptyDir, SourceID: "busy-dir",
+			SourceName: "busy", SourceParentID: "busy-parent",
+		},
+	)
+	ex := newCrossExecutor(t, fs, plan, xfer, true)
+	if _, err := ex.Apply(); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	// 模拟 relay 上传完成后删源：抽取的目录已空，另一个目录仍有文件。
+	fs.dirs["src-dir"] = nil
+	if removed := ex.FinalizeEmptyDirCleanup(); removed != 1 {
+		t.Fatalf("FinalizeEmptyDirCleanup removed=%d, want 1", removed)
+	}
+	if got := plan.Actions[1].Status; got != "done" {
+		t.Fatalf("empty dir status=%s, want done", got)
+	}
+	if got := plan.Actions[2].Status; got != "skipped" || !strings.Contains(plan.Actions[2].Error, "目录非空") {
+		t.Fatalf("busy dir status=%s error=%q, want skipped/目录非空", got, plan.Actions[2].Error)
+	}
+}
+
 func TestCrossRelocateSkipAndFail(t *testing.T) {
 	source := domain.FileItem{ID: "f1", Name: "old.mkv"}
 	fs := &mockExecFS{dirs: map[string][]domain.FileItem{
