@@ -230,23 +230,37 @@ func (m *Manager) finishCrossTransferDownloadSuccess(ctx context.Context, taskID
 		m.finishCrossTransferDownloadError(ctx, taskID, translateError(err.Error()))
 		return false
 	}
+	// 下载已完成、转入上传阶段：这是任务生命周期的正常推进，不能被此前的
+	// 取消信号打断。否则任务停在 running、既没有 goroutine 在跑、又不属于
+	// 可恢复状态（Resume 只接受 paused/failed/canceled），成为永久僵尸。
+	// 用户此刻的暂停/删除意图由各自的操作路径负责落状态，这里只推进 phase。
 	m.patch(taskID, func(st *taskState) {
-		if ctx.Err() != nil {
-			return
-		}
-		st.Status = StatusPending
-		st.Phase = PhaseUploading
-		st.Progress = 0
-		st.DownloadedBytes = downloaded
-		st.TotalBytes = totalBytes
-		st.TargetPath = folderID
-		st.TargetDisplayPath = displayPath
-		st.SpeedBytesPerSecond = 0
-		st.Message = "源盘下载完成，等待上传"
-		st.Error = ""
-		st.speed.Reset()
+		m.setCrossTransferUploadingLocked(st, downloaded, totalBytes, folderID, displayPath)
 	})
 	return true
+}
+
+// setCrossTransferUploadingLocked 把下载完成的任务推进到上传阶段。
+// 下载已经真实完成，必须让 phase / 下载字节数继续前进，否则任务会停在
+// running 却没有 goroutine 在跑，成为不可恢复的僵尸。
+// Status 则尊重用户在此期间已做的操作（暂停/删除）：只在仍为 running 时
+// 才推进到 pending；用户已暂停的保持 paused，继续时从上传阶段接着走。
+func (m *Manager) setCrossTransferUploadingLocked(st *taskState, downloaded, totalBytes int64, folderID, displayPath string) {
+	if st.Status == StatusRunning {
+		st.Status = StatusPending
+	}
+	st.Phase = PhaseUploading
+	st.Progress = 0
+	st.DownloadedBytes = downloaded
+	st.TotalBytes = totalBytes
+	st.TargetPath = folderID
+	st.TargetDisplayPath = displayPath
+	st.SpeedBytesPerSecond = 0
+	if st.Status == StatusPending {
+		st.Message = "源盘下载完成，等待上传"
+		st.Error = ""
+	}
+	st.speed.Reset()
 }
 
 func (m *Manager) executeUpload(ctx context.Context, taskID string) {
@@ -260,6 +274,7 @@ func (m *Manager) executeUpload(ctx context.Context, taskID string) {
 	resuming := len(resume) > 0
 	progress, uploaded := resumedProgress(st)
 	accountID := st.AccountID
+	clientTaskID := st.ClientTaskID
 	localPath := st.localPath
 	cleanupLocalMode := st.CleanupLocalMode
 	cleanupLocalPath := st.CleanupLocalPath
@@ -267,6 +282,11 @@ func (m *Manager) executeUpload(ctx context.Context, taskID string) {
 	targetPath := st.TargetPath
 	conflictPolicy := st.conflictPolicy
 	sourceType := st.SourceType
+	sourceAccountID := st.SourceAccountID
+	sourceFileID := st.SourceFileID
+	sourceParentID := st.SourceParentID
+	deleteSourceOnSuccess := st.DeleteSourceOnSuccess
+	sourceCleanupDirs := st.SourceCleanupDirs
 	m.mu.Unlock()
 
 	msg := "正在上传到网盘"
@@ -314,6 +334,29 @@ func (m *Manager) executeUpload(ctx context.Context, taskID string) {
 		},
 	})
 
+	// 上传失败且疑似目标目录失效时，重建目录并重试一次。
+	// 覆盖：目标盘清理、规划期提前创建的 ID 过期、长时间排队后 ID 变更等场景。
+	if err != nil && m.isTargetDirError(err) && targetPath != "" {
+		if rebuilt, rebuildErr := m.rebuildUploadParent(ctx, taskID); rebuildErr == nil && rebuilt != targetPath {
+			targetPath = rebuilt
+			m.patch(taskID, func(st *taskState) { st.TargetPath = rebuilt })
+			m.log.Info("目标目录失效，重建后重试上传", "task_id", taskID, "new_id", rebuilt)
+			result, err = m.runLocalUpload(ctx, accountID, driver.LocalUploadRequest{
+				LocalPath:      localPath,
+				FileName:       entryName,
+				ParentID:       targetPath,
+				ConflictPolicy: conflictPolicy,
+				ResumeState:    resume,
+				OnResumeState: func(state map[string]any) {
+					m.applyResumeState(taskID, state)
+				},
+				OnProgress: func(uploaded, total int64, message string) {
+					m.updateProgress(taskID, uploaded, total, message)
+				},
+			})
+		}
+	}
+
 	m.mu.Lock()
 	st, ok = m.tasks[taskID]
 	if !ok {
@@ -327,13 +370,29 @@ func (m *Manager) executeUpload(ctx context.Context, taskID string) {
 		if ctx.Err() != nil {
 			if mode == "pause" {
 				m.patch(taskID, func(st *taskState) {
-					st.Status = StatusPaused
-					st.SpeedBytesPerSecond = 0
-					st.Message = pausedMessage(st)
+					// 接受两种暂停意图已落地的状态：
+					// · paused：Pause() 已改状态；
+					// · running + cancelMode=pause：Stop() 只设了标记未改状态，
+					//    需要由这里落为 paused，否则关机会留下 running 僵尸。
+					// 用户已继续（pending、cancelMode 清空）或进入终态时不得覆盖。
+					if st.Status == StatusPaused {
+						st.SpeedBytesPerSecond = 0
+						st.Message = pausedMessage(st)
+						return
+					}
+					if st.Status == StatusRunning && st.cancelMode == "pause" {
+						st.Status = StatusPaused
+						st.SpeedBytesPerSecond = 0
+						st.Message = pausedMessage(st)
+					}
 				})
 				return
 			}
 			m.patch(taskID, func(st *taskState) {
+				if !allowWorkerCancel(st) {
+					// 状态已被用户操作接管（暂停后继续 → pending、终态），放弃取消收尾。
+					return
+				}
 				st.Status = StatusCanceled
 				st.SpeedBytesPerSecond = 0
 				st.Message = "上传任务已取消"
@@ -343,6 +402,9 @@ func (m *Manager) executeUpload(ctx context.Context, taskID string) {
 		}
 		if shouldResetResumeState(err.Error()) {
 			m.patch(taskID, func(st *taskState) {
+				if !allowWorkerFail(st) {
+					return
+				}
 				st.Status = StatusFailed
 				st.SpeedBytesPerSecond = 0
 				st.Message = "上传失败"
@@ -364,6 +426,26 @@ func (m *Manager) executeUpload(ctx context.Context, taskID string) {
 	}
 	m.cleanupLocalSource(localPath, cleanupLocalPath, cleanupLocalMode)
 	m.releaseTaskTempBytes(taskID)
+	finalizeSource := func() {
+		if status != StatusSuccess || sourceType != SourceTypeCrossTransfer || !deleteSourceOnSuccess {
+			return
+		}
+		// 删源前先确认目标文件真实存在。上传接口返回成功但目标文件随后被
+		// 删除/清理，或结果里没有 file_id 时，宁可保留源文件也不能误删。
+		if !m.targetUploadFileExists(ctx, accountID, result.FileID) {
+			return
+		}
+		if m.deleteCrossTransferSource(sourceAccountID, sourceFileID, sourceParentID, fileName) {
+			m.cleanupSourceDirs(sourceAccountID, sourceCleanupDirs)
+		}
+	}
+	// 仅目录整理 relay 需要在 success 落盘前完成删源与空目录清理：
+	// 整理任务会等待该任务终态，提前完成收尾才能避免“任务已完成但源目录还在”。
+	// 其他跨盘任务沿用原先顺序，不改变既有行为。
+	organizeRelay := strings.HasPrefix(clientTaskID, OrganizeRelayClientPrefix)
+	if organizeRelay {
+		finalizeSource()
+	}
 	m.patch(taskID, func(st *taskState) {
 		st.Status = status
 		st.Phase = PhaseUploading
@@ -385,6 +467,9 @@ func (m *Manager) executeUpload(ctx context.Context, taskID string) {
 			st.Result[key] = value
 		}
 	})
+	if !organizeRelay {
+		finalizeSource()
+	}
 	if m.files == nil && m.bus != nil {
 		parentID := result.ParentID
 		if parentID == "" {
@@ -398,6 +483,97 @@ func (m *Manager) executeUpload(ctx context.Context, taskID string) {
 		})
 	}
 	m.publishOfflineHandoffCompleted(taskID)
+}
+
+// targetUploadFileExists 在删源前复核目标文件是否真实存在。
+// 使用 WithoutCancel 避免用户此刻取消任务导致复核被跳过而直接删源。
+func (m *Manager) targetUploadFileExists(ctx context.Context, accountID int64, fileID string) bool {
+	if m.files == nil || strings.TrimSpace(fileID) == "" {
+		return false
+	}
+	verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+	defer cancel()
+	info, err := m.files.Info(verifyCtx, accountID, fileID)
+	if err == nil && info != nil {
+		return true
+	}
+	if m.log != nil {
+		m.log.Warn("目标文件复核失败，保留源文件", "account_id", accountID, "file_id", fileID, "err", err)
+	}
+	return false
+}
+
+// deleteCrossTransferSource 跨盘整理任务上传成功后删除源盘文件（move 语义收尾）。
+// 删除失败仅记录日志，不影响任务结果；源文件可能已被手动清理，未找到视为成功。
+func (m *Manager) deleteCrossTransferSource(sourceAccountID int64, sourceFileID, sourceParentID, fileName string) bool {
+	if m.files == nil {
+		return false
+	}
+	if sourceAccountID <= 0 || strings.TrimSpace(sourceFileID) == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	err := m.files.DeleteFiles(ctx, sourceAccountID, []string{sourceFileID}, sourceParentID)
+	if err == nil || isSourceMissing(err) {
+		return true
+	}
+	if m.log != nil {
+		m.log.Warn("跨盘整理删除源文件失败，请手动清理", "source_account_id", sourceAccountID, "source_file_id", sourceFileID, "file_name", fileName, "err", err)
+	}
+	return false
+}
+
+// cleanupSourceDirs 在源文件内容被删除后，从最深层开始清理空目录。
+// 网盘列目录有最终一致性延迟，空列表需要二次确认；非空目录直接跳过，
+// 其它并发上传/未传输完的文件仍留在目录里时不会误删。
+func (m *Manager) cleanupSourceDirs(sourceAccountID int64, dirs []domain.SourceCleanupDir) {
+	if m.files == nil || sourceAccountID <= 0 || len(dirs) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	for _, dir := range dirs {
+		if strings.TrimSpace(dir.ID) == "" {
+			continue
+		}
+		items, err := m.files.List(ctx, sourceAccountID, dir.ID, true)
+		if err != nil {
+			if isSourceMissing(err) {
+				continue
+			}
+			break
+		}
+		if len(items) > 0 {
+			time.Sleep(crossTransferEmptyDirVerifyDelay)
+			items, err = m.files.List(ctx, sourceAccountID, dir.ID, true)
+			if err != nil || len(items) > 0 {
+				break
+			}
+		}
+		if err := m.files.DeleteFiles(ctx, sourceAccountID, []string{dir.ID}, dir.ParentID); err != nil && !isSourceMissing(err) {
+			if m.log != nil {
+				m.log.Warn("跨盘整理清理源端空目录失败", "source_account_id", sourceAccountID, "dir_id", dir.ID, "err", err)
+			}
+			break
+		}
+	}
+}
+
+const crossTransferEmptyDirVerifyDelay = 800 * time.Millisecond
+
+func isSourceMissing(err error) bool {
+	if err == nil {
+		return false
+	}
+	if ae, ok := domain.AsAppError(err); ok && ae.Code == domain.CodeNotFound {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not found") ||
+		strings.Contains(msg, "不存在") ||
+		strings.Contains(msg, "not exist") ||
+		strings.Contains(msg, "no such file")
 }
 
 func shouldResetResumeState(errMsg string) bool {
@@ -417,7 +593,12 @@ func (m *Manager) updateDownloadProgress(taskID string, downloaded, total int64,
 		m.mu.Unlock()
 		return
 	}
-	if isCompletedUploadStatus(st.Status) {
+	// 进度回报只允许描述"正在下载/即将开始下载"的任务：
+	// - pending 是阶段切换（下载→上传→下载）或刚获槽位的正常前置态，必须
+	//   保留原来的"推进到 running"语义，否则跨盘任务会卡在 pending 不进入上传；
+	// - paused/失败/取消/终态的迟到回调不得复活成 running，否则暂停置位的
+	//   paused 被覆盖后，取消收尾会看到"运行中"而误判为已取消。
+	if st.Status != StatusPending && st.Status != StatusRunning {
 		m.mu.Unlock()
 		return
 	}
@@ -452,32 +633,90 @@ func (m *Manager) finishCrossTransferDownloadError(ctx context.Context, taskID, 
 	m.mu.Unlock()
 
 	if ctx.Err() != nil {
-		if mode == "pause" {
-			m.patch(taskID, func(st *taskState) {
+		m.patch(taskID, func(st *taskState) {
+			switch {
+			case st.Status == StatusPaused && mode == "pause":
+				// 暂停请求已先行置位：保持暂停态（保留断点续传），等待用户继续。
 				st.Status = StatusPaused
 				st.Phase = PhaseDownloading
 				st.SpeedBytesPerSecond = 0
 				st.Message = "源盘下载已暂停"
 				st.Error = ""
-			})
-			return
-		}
-		m.patch(taskID, func(st *taskState) {
-			st.Status = StatusCanceled
-			st.Phase = PhaseDownloading
-			st.SpeedBytesPerSecond = 0
-			st.Message = "跨盘任务已取消"
-			st.Error = "跨盘任务已取消"
+			case allowWorkerCancel(st):
+				// 运行中被取消（删除/系统停止）。
+				st.Status = StatusCanceled
+				st.Phase = PhaseDownloading
+				st.SpeedBytesPerSecond = 0
+				st.Message = "跨盘任务已取消"
+				st.Error = "跨盘任务已取消"
+			default:
+				// 状态已被用户操作接管（暂停后继续 → pending、终态），忽略本次收尾。
+			}
 		})
+		// 删除/系统停止导致的取消：任务离开活动队列，释放预扣配额。
+		m.releaseTaskTempBytesIfTerminal(taskID)
 		return
 	}
+	// 真实错误：暂停请求与错误并发时（Pause 已置 paused、cancel 尚未传播），
+	// 不能把已暂停的任务覆盖成失败。
 	m.patch(taskID, func(st *taskState) {
+		if !allowWorkerFail(st) {
+			return
+		}
 		st.Status = StatusFailed
 		st.Phase = PhaseDownloading
 		st.SpeedBytesPerSecond = 0
 		st.Message = "源盘下载失败"
 		st.Error = errMsg
 	})
+	m.releaseTaskTempBytesIfTerminal(taskID)
+}
+
+// isTargetDirError 判断上传错误是否疑似"目标父目录不存在"。
+// 各驱动文案不同，统一按关键词匹配；宁可多重建一次目录（幂等），
+// 也不要让可自愈的目录失效直接变成失败任务。
+func (m *Manager) isTargetDirError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, kw := range []string{
+		"父文件夹", "父目录", "parent", "文件夹不存在", "目录不存在",
+		"folder not found", "directory not found", "not a folder",
+	} {
+		if strings.Contains(msg, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// rebuildUploadParent 在目标目录 ID 失效时按 RelDir / TargetDisplayPath 重建。
+func (m *Manager) rebuildUploadParent(ctx context.Context, taskID string) (string, error) {
+	m.mu.Lock()
+	st, ok := m.tasks[taskID]
+	if !ok {
+		m.mu.Unlock()
+		return "", domain.Errorf(domain.CodeNotFound, "任务不存在")
+	}
+	accountID := st.AccountID
+	relDir := strings.Trim(st.RelDir, "/")
+	displayPath := strings.Trim(st.TargetDisplayPath, "/")
+	m.mu.Unlock()
+
+	if m.files == nil {
+		return "", domain.Errorf(domain.CodeInternal, "文件服务未就绪")
+	}
+	for _, rebuild := range []string{relDir, displayPath} {
+		if rebuild == "" {
+			continue
+		}
+		folderID, err := ensureUploadTargetDir(ctx, m.files, m.targetDirCache, accountID, "", rebuild)
+		if err == nil && folderID != "" {
+			return folderID, nil
+		}
+	}
+	return "", domain.Errorf(domain.CodeNotFound, "目标目录无法重建（任务 %s）", taskID)
 }
 
 func (m *Manager) resolveCrossTransferTarget(ctx context.Context, taskID string) (string, string, error) {

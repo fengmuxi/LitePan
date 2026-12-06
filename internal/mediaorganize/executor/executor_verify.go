@@ -131,6 +131,12 @@ func (e *Executor) safeMoveSingle(fileID, targetParentID, sourceParentID, source
 }
 
 func (e *Executor) renameWithVerify(fileID, newName, parentID, beforeName string) error {
+	return e.renameWithVerifyOn(e.accountID, fileID, newName, parentID, beforeName)
+}
+
+// renameWithVerifyOn 在指定账号上改名并二次确认；目标侧改名（跨盘整理）
+// 传入目标账号即可复用同一套验证逻辑。
+func (e *Executor) renameWithVerifyOn(accountID int64, fileID, newName, parentID, beforeName string) error {
 	renameID := fileID
 	if isPathFileID(fileID) {
 		if current, err := e.findItemInDir(parentID, fileID, beforeName, ""); err == nil && current != nil {
@@ -138,7 +144,7 @@ func (e *Executor) renameWithVerify(fileID, newName, parentID, beforeName string
 		}
 	}
 	var lastErr error
-	if err := e.files.RenameFile(e.ctx, e.accountID, renameID, newName, parentID); err != nil {
+	if err := e.files.RenameFile(e.ctx, accountID, renameID, newName, parentID); err != nil {
 		lastErr = err
 	} else {
 		e.invalidateDirCache(parentID)

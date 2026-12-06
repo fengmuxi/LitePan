@@ -114,6 +114,15 @@ export interface CrossTransferPlainEnqueueSource {
   ancestor_ids?: string[];
 }
 
+/** 文件级勾选清单（非空时后端跳过目录枚举，直接按清单入队）。 */
+export interface CrossTransferPlainEnqueueFile {
+  source_file_id: string;
+  rel_path: string;
+  rel_dir: string;
+  name: string;
+  size: number;
+}
+
 export interface CrossTransferPlainEnqueueRequest {
   source_account_id: number;
   source_account_name: string;
@@ -124,6 +133,7 @@ export interface CrossTransferPlainEnqueueRequest {
   target_parent_id: string;
   target_display_path: string;
   sources: CrossTransferPlainEnqueueSource[];
+  files?: CrossTransferPlainEnqueueFile[];
   conflict: "skip" | "rename" | "overwrite";
 }
 

@@ -30,15 +30,20 @@ type stopError struct{}
 func (stopError) Error() string { return "executor stopped" }
 
 type Executor struct {
-	ctx       context.Context
-	files     FileService
-	plan      *moplan.Plan
-	accountID int64
-	overwrite bool
-	log       LogFunc
-	stopFn    StopFunc
-	resolved  map[string]string
-	dirCache  map[string][]domain.FileItem
+	ctx             context.Context
+	files           FileService
+	plan            *moplan.Plan
+	accountID       int64
+	targetAccountID int64
+	crossXfer       CrossTransfer
+	deleteSource    bool
+	overwrite       bool
+	log             LogFunc
+	stopFn          StopFunc
+	resolved        map[string]string
+	dirCache        map[string][]domain.FileItem
+	targetDirCache  map[string][]domain.FileItem
+	relayTaskIDs    []string
 }
 
 func New(
@@ -49,6 +54,7 @@ func New(
 	overwrite bool,
 	log LogFunc,
 	checkStop StopFunc,
+	opts ...Option,
 ) *Executor {
 	if log == nil {
 		log = func(string) {}
@@ -56,17 +62,27 @@ func New(
 	if checkStop == nil {
 		checkStop = func() error { return nil }
 	}
-	return &Executor{
-		ctx:       ctx,
-		files:     files,
-		plan:      plan,
-		accountID: accountID,
-		overwrite: overwrite,
-		log:       log,
-		stopFn:    checkStop,
-		resolved:  map[string]string{},
-		dirCache:  map[string][]domain.FileItem{},
+	e := &Executor{
+		ctx:            ctx,
+		files:          files,
+		plan:           plan,
+		accountID:      accountID,
+		overwrite:      overwrite,
+		log:            log,
+		stopFn:         checkStop,
+		resolved:       map[string]string{},
+		dirCache:       map[string][]domain.FileItem{},
+		targetDirCache: map[string][]domain.FileItem{},
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(e)
+		}
+	}
+	if e.targetAccountID == e.accountID {
+		e.targetAccountID = 0
+	}
+	return e
 }
 
 func (e *Executor) Apply() (map[string]any, error) {
@@ -108,9 +124,19 @@ func (e *Executor) Apply() (map[string]any, error) {
 	if err := e.applyMetadataFollowers(); err != nil {
 		return nil, err
 	}
+	deferCleanup := e.isCross() && e.deleteSource && e.hasPendingRelay()
 	for _, action := range deleteActions {
 		if err := e.checkStop(); err != nil {
 			return nil, err
+		}
+		if deferCleanup {
+			// relay 源文件还在后台上传任务里，删源完成前目录必然非空；
+			// 清理链已随上传任务下发，等删源完成后由 upload 侧执行。
+			action.Status = "skipped"
+			action.Error = "跨盘普传排队中，空目录清理已移交传输任务"
+			e.log(fmt.Sprintf("[执行] 空目录清理延后至跨盘传输完成 %s", action.SourceName))
+			e.finishAction(action, nil, "delete_empty_dir")
+			continue
 		}
 		err := e.execDeleteEmptyDir(action)
 		e.finishAction(action, err, "delete_empty_dir")
@@ -125,7 +151,13 @@ func (e *Executor) finishAction(action *moplan.PlanAction, err error, label stri
 	action.ExecutedAt = nowStr()
 	if err != nil {
 		if err == ErrStopped {
-			panic(err)
+			// 用户停止不是崩溃：标记跳过并留痕即可。此前直接 panic 会让
+			// startRunner 的裸 goroutine 连带整个进程退出，重启后任务状态
+			// 残留为"执行中"而内存日志清空，表现为日志面板永远空白。
+			action.Status = "skipped"
+			action.Error = "任务已停止"
+			e.log(fmt.Sprintf("[执行] 动作已停止 %s (%s)", action.ID, label))
+			return
 		}
 		action.Status = "failed"
 		action.Error = err.Error()
@@ -149,7 +181,8 @@ func (e *Executor) prescanConflicts(relocateActions []*moplan.PlanAction) (map[s
 		if err := e.checkStop(); err != nil {
 			return nil, err
 		}
-		items, err := e.listDir(parentID, true)
+		// 目标目录树在目标账号上（跨盘时与任务账号不同）。
+		items, err := e.listTargetDir(parentID, true)
 		if err != nil {
 			e.log(fmt.Sprintf("[预扫描] 列目标目录失败 %s: %v（将退化为执行时检查）", parentID, err))
 			continue
@@ -222,6 +255,18 @@ func (e *Executor) executeRelocates(relocateActions []*moplan.PlanAction, overwr
 		if len(parts) != 2 {
 			continue
 		}
+		if e.isCross() {
+			// 跨盘整理：逐文件秒传/relay 传输，传输即定名，无需 postMoveRename。
+			if err := e.execCrossRelocateBatch(actions, parts[0], parts[1]); err != nil {
+				return err
+			}
+			for _, action := range actions {
+				if action.Status == "done" && action.ResolvedID != "" {
+					plannedSources[action.ResolvedID] = struct{}{}
+				}
+			}
+			continue
+		}
 		if err := e.execBatchMove(actions, parts[0], parts[1]); err != nil {
 			return err
 		}
@@ -269,11 +314,15 @@ func (e *Executor) execOverwriteDeletions(plannedSources map[string]struct{}, ov
 		}
 		ids := e.verifyOverwriteTargets(parentID, targets)
 		if len(ids) != 0 {
-			if err := e.files.DeleteFiles(e.ctx, e.accountID, ids, parentID); err != nil {
+			if err := e.files.DeleteFiles(e.ctx, e.targetSideAccount(), ids, parentID); err != nil {
 				e.log(fmt.Sprintf("[覆盖] 删除失败: %v", err))
 			}
 		}
-		e.invalidateDirCache(parentID)
+		if e.isCross() {
+			e.invalidateTargetDirCache(parentID)
+		} else {
+			e.invalidateDirCache(parentID)
+		}
 	}
 	return nil
 }
@@ -454,7 +503,7 @@ func (e *Executor) execBatchMove(actions []*moplan.PlanAction, currentParent, ta
 
 func (e *Executor) postMoveRename(action *moplan.PlanAction, targetParentID string, plannedSources map[string]struct{}) error {
 	// 覆盖前用同一份最新清单核对源和目标。
-	items, err := e.listDir(targetParentID, e.overwrite)
+	items, err := e.listTargetDir(targetParentID, e.overwrite)
 	if err != nil {
 		return fmt.Errorf("无法复核移动后的目标目录: %w", err)
 	}
@@ -496,16 +545,16 @@ func (e *Executor) postMoveRename(action *moplan.PlanAction, targetParentID stri
 		if current.ID != action.SourceID || conflict.ID == "" {
 			return fmt.Errorf("无法确认覆盖的源文件或目标文件")
 		}
-		if err := e.files.DeleteFiles(e.ctx, e.accountID, []string{conflict.ID}, targetParentID); err != nil {
+		if err := e.files.DeleteFiles(e.ctx, e.targetSideAccount(), []string{conflict.ID}, targetParentID); err != nil {
 			return fmt.Errorf("覆盖冲突文件失败: %w", err)
 		}
-		e.invalidateDirCache(targetParentID)
+		e.invalidateTargetDirCache(targetParentID)
 	}
-	if err := e.renameWithVerify(current.ID, action.TargetName, targetParentID, current.Name); err != nil {
+	if err := e.renameWithVerifyOn(e.targetSideAccount(), current.ID, action.TargetName, targetParentID, current.Name); err != nil {
 		return err
 	}
 	e.finishRename(action, current.ID)
-	e.invalidateDirCache(targetParentID)
+	e.invalidateTargetDirCache(targetParentID)
 	e.log(fmt.Sprintf("[执行] 整理 %s → %s", current.Name, action.TargetName))
 	return nil
 }
@@ -525,15 +574,16 @@ func (e *Executor) execEnsureDir(action *moplan.PlanAction) error {
 	if parentID == "" {
 		return fmt.Errorf("父目录未解析: %s", action.TargetParentID)
 	}
-	if existing, err := e.findChildDir(parentID, action.TargetName, false); err == nil && existing != "" {
+	accountID := e.targetSideAccount()
+	if existing, err := e.findTargetChildDir(parentID, action.TargetName, false); err == nil && existing != "" {
 		action.Status = "done"
 		action.ResolvedID = existing
 		e.resolved[action.ID] = existing
 		return nil
 	}
-	item, err := e.files.CreateFolder(e.ctx, e.accountID, parentID, action.TargetName)
+	item, err := e.files.CreateFolder(e.ctx, accountID, parentID, action.TargetName)
 	if err != nil {
-		if existing, findErr := e.findChildDir(parentID, action.TargetName, true); findErr == nil && existing != "" {
+		if existing, findErr := e.findTargetChildDir(parentID, action.TargetName, true); findErr == nil && existing != "" {
 			action.Status = "done"
 			action.ResolvedID = existing
 			e.resolved[action.ID] = existing
@@ -544,7 +594,11 @@ func (e *Executor) execEnsureDir(action *moplan.PlanAction) error {
 	action.Status = "done"
 	action.ResolvedID = item.ID
 	e.resolved[action.ID] = item.ID
-	e.invalidateDirCache(parentID)
+	if e.isCross() {
+		e.invalidateTargetDirCache(parentID)
+	} else {
+		e.invalidateDirCache(parentID)
+	}
 	e.log(fmt.Sprintf("[执行] 创建目录 %s → %s", action.TargetName, item.ID))
 	return nil
 }
@@ -553,6 +607,10 @@ func (e *Executor) execMoveAndRenameDir(action *moplan.PlanAction) error {
 	targetParentID := e.resolveRef(action.TargetParentID)
 	if targetParentID == "" {
 		return fmt.Errorf("父目录未解析: %s", action.TargetParentID)
+	}
+	if e.isCross() {
+		// 跨盘整理：驱动无法跨盘 MoveFiles，退化为目标账号建目录 + 目录树传输。
+		return e.execCrossMoveAndRenameDir(action)
 	}
 	sourceID := action.SourceID
 	targetName := action.TargetName
@@ -603,7 +661,7 @@ func (e *Executor) execMoveAndRenameDir(action *moplan.PlanAction) error {
 
 	finalID := renameID
 	if currentName != targetName {
-		if err := e.renameWithVerify(renameID, targetName, targetParentID, currentName); err != nil {
+		if err := e.renameWithVerifyOn(e.targetSideAccount(), renameID, targetName, targetParentID, currentName); err != nil {
 			return fmt.Errorf("改名失败: %w", err)
 		}
 		if renamed, findErr := e.findItemInDir(targetParentID, renameID, sourceLabel, targetName); findErr == nil && renamed != nil {

@@ -2155,3 +2155,241 @@ func TestDirSeasonFallbackFromDirName(t *testing.T) {
 		t.Fatalf("expected relocate action for f1, actions=%+v", plan.Actions)
 	}
 }
+
+func relocationForFile(t *testing.T, cfg planner.TaskConfig, fs *mockFS, fileID string) moplan.PlanAction {
+	t.Helper()
+	p := planner.New(
+		t.Context(),
+		fs,
+		1,
+		cfg,
+		planner.Settings{"mo_media_tag_order": "[]"},
+		"keep-original-name-test",
+		nil,
+		nil,
+		nil,
+		nil,
+	)
+	plan, err := p.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range plan.Actions {
+		if action.Kind == moplan.ActionKindRelocate && action.SourceID == fileID {
+			return action
+		}
+	}
+	t.Fatalf("expected relocate action for %s, actions=%+v skipped=%+v", fileID, plan.Actions, plan.Skipped)
+	return moplan.PlanAction{}
+}
+
+func relocationTargetNameForFile(t *testing.T, cfg planner.TaskConfig, fs *mockFS, fileID string) string {
+	t.Helper()
+	return relocationForFile(t, cfg, fs, fileID).TargetName
+}
+
+func TestMoveTaskMarksKeepOriginalNameForPreview(t *testing.T) {
+	const original = "Movie.Original.Name.2020.1080p.WEB-DL.x264.mkv"
+	fs := &mockFS{dirs: map[string][]domain.FileItem{
+		"source": {{ID: "file", Name: original}},
+		"target": {},
+	}}
+	cfg := planner.TaskConfig{
+		TargetDirectoryID: "source",
+		TargetRootID:      "target",
+		ActionType:        "move",
+		MediaType:         "movie",
+		KeepOriginalName:  true,
+		Recursive:         true,
+		FileExtensions:    "mkv",
+	}
+
+	action := relocationForFile(t, cfg, fs, "file")
+	if action.Metadata["keep_original_name"] != true {
+		t.Fatalf("预览需要 keep_original_name 标记来显示正确模式，metadata=%+v", action.Metadata)
+	}
+}
+
+func TestMoveTaskCanKeepOriginalFileName(t *testing.T) {
+	const original = "Movie.Original.Name.2020.1080p.WEB-DL.x264.mkv"
+	fs := &mockFS{dirs: map[string][]domain.FileItem{
+		"source": {{ID: "file", Name: original}},
+		"target": {},
+	}}
+	baseCfg := planner.TaskConfig{
+		TargetDirectoryID: "source",
+		TargetRootID:      "target",
+		ActionType:        "move",
+		MediaType:         "movie",
+		Recursive:         true,
+		FileExtensions:    "mkv",
+	}
+
+	standardized := relocationTargetNameForFile(t, baseCfg, fs, "file")
+	if standardized == original {
+		t.Fatalf("默认移动模式应按规范重命名，实际仍为原名: %q", standardized)
+	}
+
+	keepCfg := baseCfg
+	keepCfg.KeepOriginalName = true
+	kept := relocationTargetNameForFile(t, keepCfg, fs, "file")
+	if kept != original {
+		t.Fatalf("keep_original_name=true 时应保留原名，期望 %q，实际 %q", original, kept)
+	}
+}
+
+func TestKeepOriginalNameDoesNotApplyToRenameTask(t *testing.T) {
+	const original = "Movie.Original.Name.2020.1080p.WEB-DL.x264.mkv"
+	fs := &mockFS{dirs: map[string][]domain.FileItem{
+		"source": {{ID: "file", Name: original}},
+	}}
+	cfg := planner.TaskConfig{
+		TargetDirectoryID: "source",
+		ActionType:        "rename",
+		MediaType:         "movie",
+		RenameMarker:      "off",
+		KeepOriginalName:  true,
+		Recursive:         true,
+		FileExtensions:    "mkv",
+	}
+
+	got := relocationTargetNameForFile(t, cfg, fs, "file")
+	if got == original {
+		t.Fatalf("原地重命名模式下 keep_original_name 不应生效，实际仍为原名: %q", got)
+	}
+}
+
+func TestMoveTaskKeepsOriginalWorkDirectoryName(t *testing.T) {
+	const original = "Movie.Original.Name.2020.1080p.WEB-DL.x264.mkv"
+	fs := &mockFS{dirs: map[string][]domain.FileItem{
+		"source": {{ID: "work", Name: "2024", IsDir: true}},
+		"work":   {{ID: "file", Name: original}},
+		"target": {},
+	}}
+	cfg := planner.TaskConfig{
+		TargetDirectoryID: "source",
+		TargetRootID:      "target",
+		ActionType:        "move",
+		MediaType:         "movie",
+		KeepOriginalName:  true,
+		Recursive:         true,
+		FileExtensions:    "mkv",
+	}
+
+	p := planner.New(t.Context(), fs, 1, cfg, planner.Settings{"mo_media_tag_order": "[]"}, "keep-dir-test", nil, nil, nil, nil)
+	plan, err := p.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	workDirKept := false
+	for _, action := range plan.Actions {
+		if (action.Kind == moplan.ActionKindEnsureDir || action.Kind == moplan.ActionKindMoveAndRenameDir) && action.TargetName == "2024" {
+			workDirKept = true
+		}
+		if action.Kind == moplan.ActionKindEnsureDir && action.TargetName == "Movie Original Name (2020)" {
+			t.Fatalf("不应生成规范化的作品目录名，actions=%+v", plan.Actions)
+		}
+		if newName, ok := action.Metadata["group_new_dir_name"]; ok && newName != "2024" {
+			t.Fatalf("预览中的目标目录名应保留原样，实际=%v，action=%+v", newName, action)
+		}
+	}
+	if !workDirKept {
+		t.Fatalf("应创建保留原名的目标目录 2024，actions=%+v", plan.Actions)
+	}
+}
+
+func TestMoveTaskKeepsOriginalSeasonDirectoryName(t *testing.T) {
+	fs := &mockFS{dirs: map[string][]domain.FileItem{
+		"source": {{ID: "show", Name: "牧神记", IsDir: true}},
+		"show":   {{ID: "season", Name: "第01季", IsDir: true}},
+		"season": {{ID: "ep01", Name: "牧神记.S01E01.mkv"}},
+		"target": {},
+	}}
+	cfg := planner.TaskConfig{
+		TargetDirectoryID: "source",
+		TargetRootID:      "target",
+		ActionType:        "move",
+		MediaType:         "tv",
+		KeepOriginalName:  true,
+		Recursive:         true,
+		FileExtensions:    "mkv",
+	}
+
+	p := planner.New(t.Context(), fs, 1, cfg, planner.Settings{"mo_media_tag_order": "[]"}, "keep-season-dir-test", nil, nil, nil, nil)
+	plan, err := p.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seasonKept := false
+	previewDirMarked := false
+	previewDirChainMarked := false
+	for _, action := range plan.Actions {
+		if (action.Kind == moplan.ActionKindEnsureDir || action.Kind == moplan.ActionKindMoveAndRenameDir) && action.TargetName == "第01季" {
+			seasonKept = true
+		}
+		if action.TargetName == "Season 01" {
+			t.Fatalf("不应再生成标准季目录名 Season 01，actions=%+v", plan.Actions)
+		}
+		if action.Kind != moplan.ActionKindRelocate {
+			continue
+		}
+		if action.Metadata["target_dir_name"] == "第01季" {
+			previewDirMarked = true
+		}
+		if chain, ok := action.Metadata["target_dir_chain"].([]string); ok &&
+			len(chain) > 0 && chain[len(chain)-1] == "第01季" {
+			previewDirChainMarked = true
+		}
+	}
+	if !previewDirMarked {
+		t.Fatalf("文件动作应带 target_dir_name=第01季 供预览显示子目录，actions=%+v", plan.Actions)
+	}
+	if !previewDirChainMarked {
+		t.Fatalf("文件动作应带 target_dir_chain 且叶节点为第01季，供预览目录树还原层级，actions=%+v", plan.Actions)
+	}
+	if !seasonKept {
+		t.Fatalf("应保留原季目录名 第01季，actions=%+v", plan.Actions)
+	}
+}
+
+func TestMoveTaskKeepsFullSourceDirectoryChain(t *testing.T) {
+	fs := &mockFS{dirs: map[string][]domain.FileItem{
+		"source":   {{ID: "cat1", Name: "动画", IsDir: true}},
+		"cat1":     {{ID: "cat2", Name: "国产动画", IsDir: true}},
+		"cat2":     {{ID: "year2024", Name: "2024", IsDir: true}},
+		"year2024": {{ID: "show", Name: "牧神记 (2024) {tmdb-236534}", IsDir: true}},
+		"show":     {{ID: "season", Name: "Season 1", IsDir: true}},
+		"season":   {{ID: "ep01", Name: "牧神记.S01E01.mkv"}},
+		"target":   {},
+	}}
+	cfg := planner.TaskConfig{
+		TargetDirectoryID: "source",
+		TargetRootID:      "target",
+		ActionType:        "move",
+		MediaType:         "tv",
+		KeepOriginalName:  true,
+		Recursive:         true,
+		FileExtensions:    "mkv",
+	}
+
+	p := planner.New(t.Context(), fs, 1, cfg, planner.Settings{"mo_media_tag_order": "[]"}, "keep-full-chain-test", nil, nil, nil, nil)
+	plan, err := p.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "动画/国产动画/2024/牧神记 (2024) {tmdb-236534}/Season 1"
+	for _, action := range plan.Actions {
+		if action.Kind != moplan.ActionKindRelocate {
+			continue
+		}
+		chain, ok := action.Metadata["target_dir_chain"].([]string)
+		if !ok {
+			t.Fatalf("文件动作缺少 target_dir_chain，actions=%+v", plan.Actions)
+		}
+		if got := strings.Join(chain, "/"); got != want {
+			t.Fatalf("目录链应完整保留源层级，期望=%q 实际=%q，actions=%+v", want, got, plan.Actions)
+		}
+		return
+	}
+	t.Fatalf("未找到文件动作，actions=%+v", plan.Actions)
+}

@@ -1,0 +1,10 @@
+#!/bin/bash
+### 修改运行设置前：停止服务
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+
+if [ -x "$DIR/main" ]; then
+    "$DIR/main" stop
+fi
+
+exit 0

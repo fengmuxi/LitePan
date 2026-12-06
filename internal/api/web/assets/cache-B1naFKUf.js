@@ -1,0 +1,1 @@
+import{T as e}from"./index-DmtiZv9p.js";function t(){return e.get(`/admin/cache/stats`)}function n(){return e.post(`/admin/clear-cache`,{})}export{t as n,n as t};

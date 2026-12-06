@@ -1,0 +1,44 @@
+[
+    {
+        "stepTitle": "运行设置",
+        "items": [
+            {
+                "type": "tips",
+                "helpText": "Web 服务固定使用 5211 端口（与桌面入口一致）。修改下方选项后应用会自动重启。"
+            },
+            {
+                "type": "select",
+                "field": "wizard_log_level",
+                "label": "日志级别",
+                "initValue": "info",
+                "options": [
+                    {
+                        "label": "info（推荐）",
+                        "value": "info"
+                    },
+                    {
+                        "label": "debug（排障用）",
+                        "value": "debug"
+                    },
+                    {
+                        "label": "warn",
+                        "value": "warn"
+                    }
+                ]
+            },
+            {
+                "type": "text",
+                "field": "wizard_strm_dir",
+                "label": "STRM 输出目录",
+                "initValue": "",
+                "description": "留空表示保持不变。填写时必须为 fnOS 绝对路径，且位于 LitePan 共享目录或已在「系统设置 → 应用」中授权给 LitePan 的文件夹；其他路径会被拒绝。",
+                "rules": [
+                    {
+                        "required": false,
+                        "message": ""
+                    }
+                ]
+            }
+        ]
+    }
+]

@@ -38,6 +38,7 @@ import {
 } from "@/api/mediaOrganize";
 import AccountFolderField from "@/components/admin/AccountFolderField.vue";
 import AdminEmptyState from "@/components/admin/AdminEmptyState.vue";
+import AdminEnableToggle from "@/components/admin/AdminEnableToggle.vue";
 import AdminRunStatusCell from "@/components/admin/AdminRunStatusCell.vue";
 import AdminTableActionBtn from "@/components/admin/AdminTableActionBtn.vue";
 import AdminRowActions from "@/components/admin/AdminRowActions.vue";
@@ -101,6 +102,11 @@ type TaskForm = {
   action_type: string;
   target_root: string;
   target_root_id: string;
+  target_account_id: number;
+  delete_source: boolean;
+  keep_original_name: boolean;
+  schedule_enabled: boolean;
+  schedule_interval_minutes: number;
   media_type: string;
   rename_marker: string;
   use_tmdb: string;
@@ -115,17 +121,42 @@ const emptyForm = (): TaskForm => ({
   action_type: "move",
   target_root: "",
   target_root_id: "",
+  target_account_id: 0,
+  delete_source: true,
+  keep_original_name: false,
+  schedule_enabled: false,
+  schedule_interval_minutes: 1440,
   media_type: "auto",
   rename_marker: "",
   use_tmdb: "true",
   recursive: true,
 });
 
+// 定时间隔预设（分钟）。自定义值通过 API 也可生效，界面仅提供常用档位。
+const scheduleIntervalOptions = [
+  { value: 60, label: "每小时" },
+  { value: 180, label: "每 3 小时" },
+  { value: 360, label: "每 6 小时" },
+  { value: 720, label: "每 12 小时" },
+  { value: 1440, label: "每天" },
+  { value: 4320, label: "每 3 天" },
+  { value: 10080, label: "每周" },
+];
+
+function scheduleIntervalLabel(minutes: number): string {
+  const hit = scheduleIntervalOptions.find((o) => o.value === minutes);
+  if (hit) return hit.label;
+  if (minutes % 1440 === 0) return `每 ${minutes / 1440} 天`;
+  if (minutes % 60 === 0) return `每 ${minutes / 60} 小时`;
+  return `每 ${minutes} 分钟`;
+}
+
 const tasks = ref<MediaOrganizeTask[]>([]);
 const organizeTaskList = ref<HTMLElement | null>(null);
 const { removeWithDust } = useDustRemoval();
 const refreshing = ref(false);
 const listReady = ref(false);
+const scheduleToggling = ref<Record<string, boolean>>({});
 useAdminPageLoading(
   "tasks",
   computed(() => (!listReady.value || refreshing.value) && !tasks.value.length),
@@ -140,6 +171,7 @@ const rootPickerOpen = ref(false);
 const logTaskId = ref<string | null>(null);
 const logTaskName = ref("");
 const logs = ref<MediaOrganizeLogEntry[]>([]);
+const logError = ref("");
 const logBodyRef = ref<HTMLElement | null>(null);
 const logAutoCloseOnFinish = ref(false);
 let logPollTimer: number | null = null;
@@ -390,9 +422,22 @@ const { display: sourceDirDisplay, title: sourceDirTitle } = useAccountPathLabel
   accounts,
 });
 
-const rootDirDisplay = computed(() => (form.target_root || "").trim());
+const rootDirDisplay = computed(() => {
+  const path = (form.target_root || "").trim();
+  if (!path) return "";
+  if (isCrossAccount.value) return `${accountName(form.target_account_id)} · ${path}`;
+  return path;
+});
 
 const rootDirTitle = computed(() => rootDirDisplay.value || "点击浏览选择目录");
+
+const rootAccountHint = computed(() => {
+  if (form.action_type !== "move" || !form.account_id) return "";
+  if (isCrossAccount.value) {
+    return `跨盘整理：整理「${accountName(form.account_id)}」的文件，传输到「${accountName(form.target_account_id)}」`;
+  }
+  return "";
+});
 
 function isTaskActive(task: MediaOrganizeTask): boolean {
   return ["running", "stopping", "planning"].includes(task.status);
@@ -417,16 +462,45 @@ function statusText(task: MediaOrganizeTask): string {
   return "未执行";
 }
 
+function taskScheduleEnabled(task: MediaOrganizeTask): boolean {
+  return task.config?.schedule_enabled === true;
+}
+
+function taskScheduleText(task: MediaOrganizeTask): string {
+  if (!taskScheduleEnabled(task)) return "";
+  const minutes = task.config?.schedule_interval_minutes || 0;
+  if (minutes <= 0) return "定时";
+  let text = scheduleIntervalLabel(minutes);
+  if (task.next_run_at) {
+    text += ` · 下次 ${formatScheduleTime(task.next_run_at)}`;
+  }
+  return text;
+}
+
+function formatScheduleTime(raw: string): string {
+  const date = new Date(raw);
+  if (Number.isNaN(date.getTime())) return raw;
+  const now = new Date();
+  const sameDay = date.toDateString() === now.toDateString();
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  if (sameDay) return `${hh}:${mm}`;
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${m}-${d} ${hh}:${mm}`;
+}
+
 function statusTitle(task: MediaOrganizeTask): string {
   const result = task.last_run_result;
   if (!result) {
     if (task.status === "stopping") return "任务正在停止，当前操作完成后退出";
     return isTaskActive(task) ? "任务正在执行" : "任务尚未执行";
   }
+  const relayPart = (result.relay_queued || 0) > 0 ? `，已排队跨盘传输 ${result.relay_queued}` : "";
   if (result.stopped) {
-    return `已停止：总数 ${result.total || 0}，改名 ${result.renamed || 0}，移动 ${result.moved || 0}，跳过 ${result.skipped || 0}，失败 ${result.failed || 0}，未执行 ${result.pending || 0}`;
+    return `已停止：总数 ${result.total || 0}，改名 ${result.renamed || 0}，移动 ${result.moved || 0}，跳过 ${result.skipped || 0}，失败 ${result.failed || 0}，未执行 ${result.pending || 0}${relayPart}`;
   }
-  return `总数 ${result.total || 0}，改名 ${result.renamed || 0}，移动 ${result.moved || 0}，跳过 ${result.skipped || 0}（无需处理 ${result.normal_skipped || 0} / 需关注 ${result.abnormal_skipped || 0}），失败 ${result.failed || 0}，未执行 ${result.pending || 0}`;
+  return `总数 ${result.total || 0}，改名 ${result.renamed || 0}，移动 ${result.moved || 0}，跳过 ${result.skipped || 0}（无需处理 ${result.normal_skipped || 0} / 需关注 ${result.abnormal_skipped || 0}），失败 ${result.failed || 0}，未执行 ${result.pending || 0}${relayPart}`;
 }
 
 function resultSummary(task: MediaOrganizeTask): string {
@@ -463,6 +537,30 @@ function syncTaskListPolling() {
   taskListPolling.sync();
 }
 
+async function setTaskScheduleEnabled(task: MediaOrganizeTask, enabled: boolean) {
+  if (scheduleToggling.value[task.id]) return;
+  const minutes = Number(task.config?.schedule_interval_minutes || 0);
+  if (enabled && minutes < 15) {
+    toast.error("请先编辑任务，把定时间隔设置为至少 15 分钟");
+    return;
+  }
+  scheduleToggling.value = { ...scheduleToggling.value, [task.id]: true };
+  try {
+    await updateMediaOrganizeTask(task.id, {
+      schedule_enabled: enabled,
+      schedule_interval_minutes: enabled ? minutes : 0,
+    });
+    await loadTasks(true);
+    toast.success(enabled ? "已启用定时执行" : "已停用定时执行");
+  } catch (e) {
+    toast.error(getApiErrorMessage(e, enabled ? "启用定时失败" : "停用定时失败"));
+  } finally {
+    const next = { ...scheduleToggling.value };
+    delete next[task.id];
+    scheduleToggling.value = next;
+  }
+}
+
 function resetForm() {
   Object.assign(form, emptyForm());
 }
@@ -476,6 +574,11 @@ function openCreate() {
 function openEdit(task: MediaOrganizeTask) {
   editingId.value = task.id;
   const cfg = task.config || {};
+  const targetAccountRaw = cfg.target_account_id;
+  const targetAccountID =
+    typeof targetAccountRaw === "number"
+      ? targetAccountRaw
+      : Number.parseInt(String(targetAccountRaw ?? ""), 10) || 0;
   Object.assign(form, {
     task_name: task.task_name,
     account_id: task.account_id,
@@ -484,6 +587,11 @@ function openEdit(task: MediaOrganizeTask) {
     action_type: cfg.action_type || "move",
     target_root: cfg.target_root || "",
     target_root_id: cfg.target_root_id || "",
+    target_account_id: targetAccountID === task.account_id ? 0 : targetAccountID,
+    delete_source: cfg.delete_source_after_transfer !== false,
+    keep_original_name: cfg.keep_original_name === true,
+    schedule_enabled: cfg.schedule_enabled === true,
+    schedule_interval_minutes: cfg.schedule_interval_minutes || 1440,
     media_type: cfg.media_type || "auto",
     rename_marker: cfg.rename_marker || "",
     use_tmdb: cfg.use_tmdb !== false ? "true" : "false",
@@ -513,11 +621,16 @@ function onSourceFolderPicked(payload: { accountId: number; parentId: string; pa
 }
 
 function onRootFolderPicked(payload: { accountId: number; parentId: string; path: string }) {
-  form.account_id = payload.accountId;
+  // 目标根目录允许跨账号选择：选了哪个账号的目录，目标账号就是谁。
+  form.target_account_id = payload.accountId;
   form.target_root = payload.path || "/";
   form.target_root_id = payload.parentId;
   rootPickerOpen.value = false;
 }
+
+const isCrossAccount = computed(
+  () => form.action_type === "move" && form.target_account_id > 0 && form.target_account_id !== form.account_id,
+);
 
 function buildPayload(): MediaOrganizeTaskInput {
   return {
@@ -528,6 +641,11 @@ function buildPayload(): MediaOrganizeTaskInput {
     action_type: form.action_type,
     target_root: form.target_root,
     target_root_id: form.target_root_id,
+    target_account_id: isCrossAccount.value ? form.target_account_id : 0,
+    delete_source_after_transfer: isCrossAccount.value ? form.delete_source : false,
+    keep_original_name: form.action_type === "move" ? form.keep_original_name : false,
+    schedule_enabled: form.schedule_enabled,
+    schedule_interval_minutes: form.schedule_enabled ? form.schedule_interval_minutes : 0,
     media_type: form.media_type,
     rename_marker: form.rename_marker,
     use_tmdb: form.use_tmdb === "true",
@@ -550,6 +668,10 @@ async function submitTask() {
   }
   if (form.action_type === "rename" && !form.rename_marker.trim()) {
     toast.error("原地重命名必须设置标识：tmdb / 自定义 / off");
+    return;
+  }
+  if (form.schedule_enabled && (!form.schedule_interval_minutes || form.schedule_interval_minutes < 15)) {
+    toast.error("定时执行间隔不能小于 15 分钟");
     return;
   }
   submitting.value = true;
@@ -649,6 +771,7 @@ async function loadLogs(taskId: string) {
   try {
     const data = await fetchMediaOrganizeLogs(taskId);
     logs.value = data.logs || [];
+    logError.value = "";
     patchTaskFromLogs(taskId, data.status, data.last_run_result);
     await nextTick();
     if (logBodyRef.value) logBodyRef.value.scrollTop = logBodyRef.value.scrollHeight;
@@ -658,7 +781,11 @@ async function loadLogs(taskId: string) {
         scheduleLogPanelAutoClose();
       }
     }
-  } catch {}
+  } catch (error) {
+    // 静默吞掉轮询失败会让面板永远停在"等待任务输出…"，掩盖真实问题。
+    logError.value = error instanceof Error ? error.message : "日志加载失败，请稍后重试";
+    stopLogPolling();
+  }
 }
 
 function openLogPanel(task: MediaOrganizeTask, options?: { autoCloseOnFinish?: boolean }) {
@@ -666,6 +793,7 @@ function openLogPanel(task: MediaOrganizeTask, options?: { autoCloseOnFinish?: b
   logTaskId.value = task.id;
   logTaskName.value = task.task_name;
   logs.value = [];
+  logError.value = "";
   logAutoCloseOnFinish.value = options?.autoCloseOnFinish ?? isTaskActive(task);
   void loadLogs(task.id);
   startLogPolling(task.id);
@@ -677,6 +805,7 @@ function closeLogPanel() {
   logTaskId.value = null;
   logTaskName.value = "";
   logs.value = [];
+  logError.value = "";
   logAutoCloseOnFinish.value = false;
 }
 
@@ -989,6 +1118,10 @@ defineExpose({
               <div class="organize-task-main" :title="`${task.task_name} · ${accountName(task.account_id)}`">
                 <div class="organize-task-name">{{ task.task_name }}</div>
                 <div class="organize-account-sub">{{ accountName(task.account_id) }}</div>
+                <div v-if="taskScheduleText(task)" class="organize-schedule-sub" :title="taskScheduleText(task)">
+                  <SvgIcon name="clock" size="1em" />
+                  <span>{{ taskScheduleText(task) }}</span>
+                </div>
               </div>
             </td>
             <td class="organize-path organize-table__target-col" :title="task.config?.target_directory">{{ task.config?.target_directory || "—" }}</td>
@@ -1007,6 +1140,14 @@ defineExpose({
             </td>
             <td class="admin-table__actions">
               <AdminRowActions>
+                <AdminEnableToggle
+                  :enabled="taskScheduleEnabled(task)"
+                  :disabled="scheduleToggling[task.id] === true"
+                  aria-label="定时执行启用切换"
+                  on-title="启用定时执行"
+                  off-title="禁用定时执行"
+                  @enable="(enabled: boolean) => setTaskScheduleEnabled(task, enabled)"
+                />
                 <AdminTableActionBtn
                   v-if="isTaskActive(task)"
                   icon="stop"
@@ -1037,6 +1178,14 @@ defineExpose({
                   <button v-else type="button" class="admin-row-actions__item" @click="previewPlan(task)">
                     预览执行
                   </button>
+                  <button
+                    type="button"
+                    class="admin-row-actions__item"
+                    :disabled="scheduleToggling[task.id] === true"
+                    @click="setTaskScheduleEnabled(task, !taskScheduleEnabled(task))"
+                  >
+                    {{ taskScheduleEnabled(task) ? "禁用定时" : "启用定时" }}
+                  </button>
                   <button type="button" class="admin-row-actions__item" @click="openLogPanel(task)">
                     查看日志
                   </button>
@@ -1065,7 +1214,8 @@ defineExpose({
         <button type="button" class="organize-log-panel__close" title="关闭日志" aria-label="关闭日志" @click="closeLogPanel"><SvgIcon name="xmark" :size="14" /></button>
       </header>
       <div ref="logBodyRef" class="organize-log-panel__body">
-        <div v-if="!logs.length" class="organize-log-panel__empty">等待任务输出…</div>
+        <div v-if="logError" class="organize-log-panel__empty">日志加载失败：{{ logError }}</div>
+        <div v-else-if="!logs.length" class="organize-log-panel__empty">等待任务输出…（日志仅保留本次运行，服务重启后会清空）</div>
         <div v-for="(line, index) in logs" :key="index" class="organize-log-line">
           <span class="organize-log-time">[{{ line.time }}]</span>
           <span>{{ line.message }}</span>
@@ -1111,15 +1261,57 @@ defineExpose({
 
         <div v-if="form.action_type === 'move'" class="modal-form__row">
           <FormField label="目标根目录">
+            <template #help>
+              <SettingsHelpTooltip title="目标根目录说明">
+                <p>默认在整理目录所在网盘内选择。</p>
+                <p>弹窗左侧可切换到<b>其他网盘账号</b>：选哪个账号下的目录，文件就整理到哪个账号（跨盘整理）。</p>
+                <p>跨盘整理通过秒传 + 后台普传完成，大文件库耗时取决于网盘限速。</p>
+              </SettingsHelpTooltip>
+            </template>
             <AccountFolderField
               :display="rootDirDisplay"
               :title="rootDirTitle"
               placeholder="点击浏览选择目录"
               @browse="openRootPicker"
             />
+            <div v-if="rootAccountHint" class="mo-cross-hint">{{ rootAccountHint }}</div>
           </FormField>
           <FormField label="媒体类型">
             <AppSelect v-model="form.media_type" :options="mediaTypeOptions" />
+          </FormField>
+        </div>
+
+        <div v-if="form.action_type === 'move'" class="modal-form__row">
+          <FormField label="仅移动不重命名">
+            <template #help>
+              <SettingsHelpTooltip title="仅移动不重命名说明">
+                <p>开启后，移动到新目录时文件名和文件夹名都保持原样，不再套用标题、年份、TMDB 标识、季目录模板等规则。</p>
+                <p>文件仍会移动到你选择的目标根目录；源目录树中有名称的目录会一并保留。</p>
+                <p>关闭时维持现有行为：移动并按规范重命名文件和目录。</p>
+              </SettingsHelpTooltip>
+            </template>
+            <AppSelect
+              :model-value="form.keep_original_name ? 'true' : 'false'"
+              :options="[
+                { value: 'false', label: '关闭：移动并规范命名' },
+                { value: 'true', label: '开启：仅移动，不重命名' },
+              ]"
+              @update:model-value="(v: string | number | boolean) => (form.keep_original_name = String(v) === 'true')"
+            />
+          </FormField>
+        </div>
+
+        <div v-if="form.action_type === 'move' && isCrossAccount" class="modal-form__row">
+          <FormField label="传输成功后删除源文件">
+            <AppSelect
+              :model-value="form.delete_source ? 'true' : 'false'"
+              :options="[
+                { value: 'true', label: '删除（移动语义）' },
+                { value: 'false', label: '保留（复制语义）' },
+              ]"
+              @update:model-value="(v: string | number | boolean) => (form.delete_source = String(v) === 'true')"
+            />
+            <div class="mo-cross-hint">秒传命中的文件立即删源；走后台普传的文件在上传成功后自动删源，失败时源文件保留。</div>
           </FormField>
         </div>
 
@@ -1143,6 +1335,27 @@ defineExpose({
         <div class="modal-form__row">
           <FormField label="使用 TMDB 匹配">
             <AppSelect v-model="form.use_tmdb" :options="boolOptions" />
+          </FormField>
+          <FormField label="定时执行">
+            <template #help>
+              <SettingsHelpTooltip title="定时执行说明">
+                <p>开启后系统按所选间隔自动执行该任务（生成计划并整理），无需手动点击。</p>
+                <p>保存任务后从下一个间隔周期开始生效；手动执行会顺延下一次定时时间。</p>
+                <p>任务正在执行时到点不会重复触发。</p>
+              </SettingsHelpTooltip>
+            </template>
+            <AppSelect
+              :model-value="form.schedule_enabled ? 'true' : 'false'"
+              :options="boolOptions"
+              @update:model-value="(v: string | number | boolean) => (form.schedule_enabled = String(v) === 'true')"
+            />
+          </FormField>
+        </div>
+
+        <div v-if="form.schedule_enabled" class="modal-form__row">
+          <FormField label="执行间隔">
+            <AppSelect v-model="form.schedule_interval_minutes" :options="scheduleIntervalOptions" />
+            <div class="mo-cross-hint">开启后按所选间隔自动运行；手动执行一次会顺延下一个定时点。</div>
           </FormField>
         </div>
 
@@ -1213,14 +1426,14 @@ defineExpose({
           v-if="preview.tmdbStatus.value === 'disabled_task'"
           class="organize-plan-tmdb-banner organize-plan-tmdb-banner--info"
         >
-          <span>任务未开启 TMDB 匹配，本次仅使用文件名识别。请编辑任务，将「使用 TMDB 匹配」设为开启后重新生成。</span>
+          <span>任务未开启 TMDB 匹配，本次不会调用 TMDB；仅按文件名解析媒体信息，并沿用源文件名/目录中已有的 TMDB 标识（不是本次识别结果）。若需自动匹配，请编辑任务开启「使用 TMDB 匹配」后重新生成。</span>
         </div>
         <div
           v-else-if="preview.tmdbStatus.value && preview.tmdbStatus.value !== 'available'"
           class="organize-plan-tmdb-banner"
         >
-          <span v-if="preview.tmdbStatus.value === 'no_api_key'">未配置 TMDB API Key，本次计划仅使用文件名识别；请先在「整理设置」保存 Key 后重新生成。</span>
-          <span v-else-if="preview.tmdbStatus.value === 'unreachable'">TMDB 不可达，本次计划跳过了 TMDB 匹配；请检查网络或代理后再点击「重新生成」。</span>
+          <span v-if="preview.tmdbStatus.value === 'no_api_key'">未配置 TMDB API Key，本次计划仅按文件名解析，并沿用源文件名/目录中已有的 TMDB 标识（不是本次识别结果）；请先在「整理设置」保存 Key 后重新生成。</span>
+          <span v-else-if="preview.tmdbStatus.value === 'unreachable'">TMDB 不可达，本次计划跳过匹配，仅按文件名解析，并沿用源文件名/目录中已有的 TMDB 标识（不是本次识别结果）；请检查网络或代理后再点击「重新生成」。</span>
           <span v-else>TMDB 状态异常: {{ preview.tmdbStatus.value }}</span>
           <AppButton type="button" variant="secondary" size="sm" :disabled="tmdbTesting" @click="testTmdb">
             {{ tmdbTesting ? "测试中…" : "立即测试" }}
@@ -1255,7 +1468,7 @@ defineExpose({
             需手动匹配 <span class="organize-plan-tab-count">{{ preview.needsMatch.value.length }}</span>
           </button>
           <span v-if="preview.noTmdbCount.value > 0" class="organize-plan-tabs-warning">
-            ⚠ {{ preview.noTmdbCount.value }} 项未匹配 TMDB（无 ID）
+            ⚠ {{ preview.noTmdbCount.value }} 项{{ preview.tmdbStatus.value === "disabled_task" ? "无 TMDB 标识" : "未匹配 TMDB（无 ID）" }}
           </span>
         </div>
 
@@ -1305,8 +1518,15 @@ defineExpose({
                       class="organize-plan-group-classification"
                       :class="{ 'organize-plan-group-classification--degraded': group.classificationDegraded }"
                     >分类：{{ group.classificationLabel }}</span>
-                    <span v-if="group.tmdbId" class="organize-plan-group-tmdb">tmdb-{{ group.tmdbId }}</span>
-                    <span v-else class="organize-plan-group-notmdb">无 TMDB</span>
+                    <span
+                      v-if="group.tmdbId && !group.tmdbInherited"
+                      class="organize-plan-group-tmdb"
+                      title="本次 TMDB 匹配结果"
+                    >tmdb-{{ group.tmdbId }}</span>
+                    <span
+                      v-else-if="!group.tmdbInherited && preview.tmdbStatus.value !== 'disabled_task' && preview.tmdbStatus.value !== 'no_api_key' && preview.tmdbStatus.value !== 'unreachable'"
+                      class="organize-plan-group-notmdb"
+                    >无 TMDB</span>
                     <span class="organize-plan-group-count">{{ group.actionCount }} 项</span>
                   </span>
                   <span class="organize-plan-group-controls">
@@ -1316,7 +1536,7 @@ defineExpose({
                       class="plan-row-btn"
                       target="_blank"
                       rel="noopener noreferrer"
-                      title="在 TMDB 核对作品"
+                      :title="group.tmdbInherited ? '按源目录已有 TMDB ID 核对作品' : '在 TMDB 核对作品'"
                       @click.stop
                     ><SvgIcon name="arrow-up-right-from-square" size="1em" /></a>
                     <button
@@ -1331,82 +1551,100 @@ defineExpose({
                 </span>
               </div>
               <div v-if="group.expanded" class="organize-plan-group-body">
-                <template v-for="row in group.rows" :key="row.type === 'range' ? `r-${row.range!.key}` : `a-${row.action!.id}`">
-                  <div v-if="row.type === 'range'" class="organize-plan-row organize-plan-row--range">
+                <template v-for="treeRow in group.treeRows" :key="treeRow.key">
+                  <div
+                    v-if="treeRow.type === 'dir'"
+                    class="organize-plan-dir-row"
+                    :style="{ paddingLeft: `${treeRow.depth * 18 + 12}px` }"
+                    @click="preview.toggleDir(treeRow.dir!.key)"
+                  >
+                    <span class="organize-plan-dir-chevron" :class="{ 'organize-plan-dir-chevron--open': treeRow.dir!.expanded }">▸</span>
+                    <span class="organize-plan-dir-icon">📁</span>
+                    <span class="organize-plan-dir-name">{{ treeRow.dir!.name }}</span>
+                    <span class="organize-plan-dir-count">{{ treeRow.dir!.actionCount }} 项</span>
+                  </div>
+                  <template v-else>
+                  <div
+                    v-if="treeRow.row!.type === 'range'"
+                    class="organize-plan-row organize-plan-row--range"
+                    :style="{ paddingLeft: `${treeRow.depth * 18}px` }"
+                  >
                     <div class="organize-plan-kind-col"><span class="organize-plan-kind organize-plan-kind--tv">剧集</span></div>
                     <div class="organize-plan-divider" />
                     <div class="organize-plan-body">
                       <div class="organize-plan-l1">
-                        S{{ String(row.range!.season).padStart(2, "0") }} ·
-                        <template v-if="row.range!.consecutive">E{{ String(row.range!.startEpisode).padStart(2, "0") }}–E{{ String(row.range!.endEpisode).padStart(2, "0") }}</template>
-                        <template v-else>E{{ String(row.range!.startEpisode).padStart(2, "0") }}–E{{ String(row.range!.endEpisode).padStart(2, "0") }} 中</template>
-                        共 {{ row.range!.count }} 集（命名一致）
+                        S{{ String(treeRow.row!.range!.season).padStart(2, "0") }} ·
+                        <template v-if="treeRow.row!.range!.consecutive">E{{ String(treeRow.row!.range!.startEpisode).padStart(2, "0") }}–E{{ String(treeRow.row!.range!.endEpisode).padStart(2, "0") }}</template>
+                        <template v-else>E{{ String(treeRow.row!.range!.startEpisode).padStart(2, "0") }}–E{{ String(treeRow.row!.range!.endEpisode).padStart(2, "0") }} 中</template>
+                        共 {{ treeRow.row!.range!.count }} 集（命名一致）
                       </div>
                       <div class="organize-plan-l2">
-                        <span class="organize-plan-oldchip">原名<span class="organize-plan-oldtip">{{ row.range!.samplePattern.oldPattern }}</span></span>
+                        <span class="organize-plan-oldchip">原名<span class="organize-plan-oldtip">{{ treeRow.row!.range!.samplePattern.oldPattern }}</span></span>
                         <span class="organize-plan-l2-dot">·</span>
-                        <span class="organize-plan-l2-mode">{{ row.range!.samplePattern.newPattern }}</span>
+                        <span class="organize-plan-l2-mode">{{ treeRow.row!.range!.samplePattern.newPattern }}</span>
                       </div>
                     </div>
-                    <button type="button" class="plan-row-toggle" @click.stop="preview.toggleRange(row.range!.key)">
-                      {{ row.range!.expanded ? "收起" : `展开 ${row.range!.count} 条` }}
+                    <button type="button" class="plan-row-toggle" @click.stop="preview.toggleRange(treeRow.row!.range!.key)">
+                      {{ treeRow.row!.range!.expanded ? "收起" : `展开 ${treeRow.row!.range!.count} 条` }}
                     </button>
                   </div>
                   <div
                     v-else
                     class="organize-plan-row"
-                    :class="{ 'organize-plan-row--editing': planEditingId === row.action!.id, 'organize-plan-row--edited': row.action!.metadata?.edited }"
+                    :class="{ 'organize-plan-row--editing': planEditingId === treeRow.row!.action!.id, 'organize-plan-row--edited': treeRow.row!.action!.metadata?.edited }"
+                    :style="{ paddingLeft: `${treeRow.depth * 18}px` }"
                   >
-                    <template v-if="planEditingId === row.action!.id">
+                    <template v-if="planEditingId === treeRow.row!.action!.id">
                       <div class="organize-plan-kind-col">
-                        <span class="organize-plan-kind" :class="{ 'organize-plan-kind--tv': planActionMeta(row.action).typeLabel !== '电影' }">{{ planActionMeta(row.action).typeLabel }}</span>
+                        <span class="organize-plan-kind" :class="{ 'organize-plan-kind--tv': planActionMeta(treeRow.row!.action).typeLabel !== '电影' }">{{ planActionMeta(treeRow.row!.action).typeLabel }}</span>
                       </div>
                       <div class="organize-plan-divider" />
                       <div class="organize-plan-body">
                         <div class="organize-plan-edit">
-                          <div class="organize-plan-edit-source">{{ row.action!.source_name }}</div>
+                          <div class="organize-plan-edit-source">{{ treeRow.row!.action!.source_name }}</div>
                           <span class="organize-plan-arrow">→</span>
                           <input
                             v-model="planEditingName"
                             class="organize-plan-edit-input"
-                            @keydown.enter="commitPlanActionEdit(row.action!)"
+                            @keydown.enter="commitPlanActionEdit(treeRow.row!.action!)"
                             @keydown.esc="cancelPlanActionEdit"
                           />
-                          <button type="button" class="plan-row-btn plan-row-btn--ok" :disabled="planEditingSaving" @click="commitPlanActionEdit(row.action!)"><SvgIcon name="check" size="1em" /></button>
+                          <button type="button" class="plan-row-btn plan-row-btn--ok" :disabled="planEditingSaving" @click="commitPlanActionEdit(treeRow.row!.action!)"><SvgIcon name="check" size="1em" /></button>
                           <button type="button" class="plan-row-btn plan-row-btn--cancel" @click="cancelPlanActionEdit"><SvgIcon name="xmark" size="1em" /></button>
                         </div>
                       </div>
                     </template>
                     <template v-else>
                       <div class="organize-plan-kind-col">
-                        <span class="organize-plan-kind" :class="{ 'organize-plan-kind--tv': planActionMeta(row.action).typeLabel !== '电影' }">{{ planActionMeta(row.action).typeLabel }}</span>
+                        <span class="organize-plan-kind" :class="{ 'organize-plan-kind--tv': planActionMeta(treeRow.row!.action).typeLabel !== '电影' }">{{ planActionMeta(treeRow.row!.action).typeLabel }}</span>
                       </div>
                       <div class="organize-plan-divider" />
                       <div class="organize-plan-body">
                         <div class="organize-plan-l1">
-                          <span class="organize-plan-oldchip">原名<span class="organize-plan-oldtip">{{ row.action!.source_name || "?" }}</span></span>
+                          <span class="organize-plan-oldchip">原名<span class="organize-plan-oldtip">{{ treeRow.row!.action!.source_name || "?" }}</span></span>
                           <span class="organize-plan-l1-arrow">→</span>
-                          <span class="organize-plan-l1-new">{{ row.action!.target_name || "?" }}</span>
+                          <span class="organize-plan-l1-new">{{ treeRow.row!.action!.target_name || "?" }}</span>
                         </div>
                         <div class="organize-plan-l2">
-                          <template v-if="planActionMeta(row.action).isDir">
-                            <span class="organize-plan-l2-mode">{{ planActionMeta(row.action).dirLabel }}</span>
+                          <template v-if="planActionMeta(treeRow.row!.action).isDir">
+                            <span class="organize-plan-l2-mode">{{ planActionMeta(treeRow.row!.action).dirLabel }}</span>
                           </template>
                           <template v-else>
-                            <span v-if="planActionMeta(row.action).title || planActionMeta(row.action).se" class="organize-plan-l2-title">{{ planActionMeta(row.action).title || planActionMeta(row.action).se }}</span>
-                            <span v-if="planActionMeta(row.action).title || planActionMeta(row.action).se" class="organize-plan-l2-dot">·</span>
-                            <span class="organize-plan-l2-mode">{{ planActionMeta(row.action).mode }}</span>
+                            <span v-if="planActionMeta(treeRow.row!.action).title || planActionMeta(treeRow.row!.action).se" class="organize-plan-l2-title">{{ planActionMeta(treeRow.row!.action).title || planActionMeta(treeRow.row!.action).se }}</span>
+                            <span v-if="planActionMeta(treeRow.row!.action).title || planActionMeta(treeRow.row!.action).se" class="organize-plan-l2-dot">·</span>
+                            <span class="organize-plan-l2-mode">{{ planActionMeta(treeRow.row!.action).mode }}</span>
                             <span class="organize-plan-l2-dot">·</span>
-                            <span class="organize-plan-l2-conf" :class="{ 'organize-plan-l2-conf--low': planActionMeta(row.action).confLow }">识别可信度 {{ planActionMeta(row.action).conf }}%</span>
+                            <span class="organize-plan-l2-conf" :class="{ 'organize-plan-l2-conf--low': planActionMeta(treeRow.row!.action).confLow }">{{ planActionMeta(treeRow.row!.action).confLabel }} {{ planActionMeta(treeRow.row!.action).conf }}%</span>
                           </template>
                         </div>
                       </div>
                       <span class="organize-plan-row-controls">
-                        <button type="button" class="plan-row-btn" title="编辑目标名" @click="startPlanActionEdit(row.action!)"><SvgIcon name="pen" size="1em" /></button>
-                        <button type="button" class="plan-row-btn plan-row-btn--danger" title="从计划中移除" @click="removePlanAction(row.action!)"><SvgIcon name="trash" size="1em" /></button>
+                        <button type="button" class="plan-row-btn" title="编辑目标名" @click="startPlanActionEdit(treeRow.row!.action!)"><SvgIcon name="pen" size="1em" /></button>
+                        <button type="button" class="plan-row-btn plan-row-btn--danger" title="从计划中移除" @click="removePlanAction(treeRow.row!.action!)"><SvgIcon name="trash" size="1em" /></button>
                       </span>
                     </template>
                   </div>
+                  </template>
                 </template>
               </div>
             </div>
@@ -1546,10 +1784,11 @@ defineExpose({
 
     <FolderPickerModal
       :open="rootPickerOpen"
-      :account-id="form.account_id || null"
+      selectable-account
+      :account-id="form.target_account_id || form.account_id || null"
       :accounts="activeAccounts"
       :initial-path="form.target_root"
-      title="选择目标根目录"
+      title="选择目标根目录（可切换账号实现跨盘整理）"
       @close="rootPickerOpen = false"
       @resolve="onRootFolderPicked"
     />
@@ -1708,6 +1947,23 @@ defineExpose({
   white-space: nowrap;
 }
 
+.organize-schedule-sub {
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.organize-schedule-sub svg {
+  flex: none;
+  opacity: 0.8;
+}
+
 .organize-path {
   color: var(--text-muted);
   overflow: hidden;
@@ -1799,6 +2055,13 @@ defineExpose({
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   overflow: hidden;
+}
+
+.mo-cross-hint {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
 }
 
 .mo-toggle-btn {
@@ -2317,6 +2580,49 @@ defineExpose({
 
 .organize-plan-group-body {
   padding: 2px 12px;
+}
+
+.organize-plan-dir-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  margin-top: 2px;
+  padding-right: 8px;
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+
+.organize-plan-dir-row:hover {
+  background: var(--surface-sunken);
+}
+
+.organize-plan-dir-chevron {
+  display: inline-flex;
+  width: 12px;
+  justify-content: center;
+  color: var(--text-muted);
+  transition: transform 0.12s ease;
+}
+
+.organize-plan-dir-chevron--open {
+  transform: rotate(90deg);
+}
+
+.organize-plan-dir-icon {
+  font-size: 12px;
+}
+
+.organize-plan-dir-name {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.organize-plan-dir-count {
+  font-size: 11px;
+  color: var(--text-muted);
 }
 
 .organize-plan-row {

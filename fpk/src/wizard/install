@@ -1,0 +1,44 @@
+[
+    {
+        "stepTitle": "LitePan 安装配置",
+        "items": [
+            {
+                "type": "tips",
+                "helpText": "LitePan 以 root 身份运行，用于把网盘挂载到本机文件系统（FUSE 直接挂载需要 root 权限）。Web 服务固定使用 5211 端口（桌面入口与之一致）。数据库、密钥与 STRM、挂载目录默认位于本应用的共享目录（LitePan/data 等于用户存储池，卸载重装不丢失）。自定义 STRM 目录必须落在应用共享目录，或先在「系统设置 → 应用 → LitePan → 允许访问以下文件」中授权（读写）。安装后可在「应用设置 → 运行设置」中调整。"
+            },
+            {
+                "type": "select",
+                "field": "wizard_log_level",
+                "label": "日志级别",
+                "initValue": "info",
+                "options": [
+                    {
+                        "label": "info（推荐）",
+                        "value": "info"
+                    },
+                    {
+                        "label": "debug（排障用）",
+                        "value": "debug"
+                    },
+                    {
+                        "label": "warn",
+                        "value": "warn"
+                    }
+                ]
+            },
+            {
+                "type": "text",
+                "field": "wizard_strm_dir",
+                "label": "STRM 输出目录",
+                "initValue": "",
+                "description": "可留空。留空使用应用共享目录下的 strm。填写时必须为 fnOS 绝对路径，且位于 LitePan 共享目录或已在「系统设置 → 应用」中授权给 LitePan 的文件夹；其他路径会被拒绝。",
+                "rules": [
+                    {
+                        "required": false,
+                        "message": ""
+                    }
+                ]
+            }
+        ]
+    }
+]

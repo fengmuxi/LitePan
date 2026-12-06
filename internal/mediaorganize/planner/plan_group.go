@@ -39,7 +39,7 @@ func (p *Planner) planGroupWithMatch(
 	if err != nil {
 		return err
 	}
-	seasonDirCache := map[int]string{}
+	seasonDirCache := map[string]string{}
 	seasonDirRenameCache := map[string]*moplan.PlanAction{}
 	for _, entry := range items {
 		if err := p.checkStop(); err != nil {
@@ -179,18 +179,22 @@ func (p *Planner) prepareGroup(key groupKey, items []batchEntry, tmdbInfo tmdbMa
 		shortTitle = title
 	}
 	folderInfo := rules.ParsedMedia{Title: shortTitle, Year: year}
-	newFolderName := rules.SanitizeFilename(rules.BuildFolderName(folderInfo, tmdbID))
+	generatedFolderName := rules.SanitizeFilename(rules.BuildFolderName(folderInfo, tmdbID))
+	targetFolderName := p.workDirNameForKey(key, items, generatedFolderName)
 	displayTitle := rules.BuildDisplayTitle(tmdbTitle, tmdbOriginal, title)
 
 	groupDirMeta := map[string]any{"group_uid": groupUID}
-	if key.dirName != "" && newFolderName != "" && !rules.IsSameGeneratedName(key.dirName, newFolderName) {
+	if p.keepOriginalName && key.dirName != "" {
 		groupDirMeta["group_old_dir_name"] = key.dirName
-		groupDirMeta["group_new_dir_name"] = newFolderName
+		groupDirMeta["group_new_dir_name"] = key.dirName
+	} else if key.dirName != "" && generatedFolderName != "" && !rules.IsSameGeneratedName(key.dirName, generatedFolderName) {
+		groupDirMeta["group_old_dir_name"] = key.dirName
+		groupDirMeta["group_new_dir_name"] = generatedFolderName
 	}
 	classificationDecision := p.classifyGroup(key.mediaKind, tmdbID, tmdbInfo.raw)
 	groupDirMeta = mergeMeta(groupDirMeta, classificationMetadata(classificationDecision))
 
-	promotedMovieParent, targetWorkRef := p.planGroupDirectory(key, items, tmdbInfo, newFolderName, classificationDecision)
+	promotedMovieParent, targetWorkRef := p.planGroupDirectory(key, items, tmdbInfo, targetFolderName, classificationDecision)
 	return plannedGroup{
 		uid:                 groupUID,
 		match:               tmdbInfo,
@@ -198,7 +202,7 @@ func (p *Planner) prepareGroup(key groupKey, items []batchEntry, tmdbInfo tmdbMa
 		year:                year,
 		season:              season,
 		inferredSeason:      inferredSeason,
-		folderName:          newFolderName,
+		folderName:          targetFolderName,
 		shortTitle:          shortTitle,
 		displayTitle:        displayTitle,
 		metadata:            groupDirMeta,
@@ -309,7 +313,7 @@ func (p *Planner) planGroupFile(
 	items []batchEntry,
 	group plannedGroup,
 	alignDefaults map[bucketKey]map[string]any,
-	seasonDirCache map[int]string,
+	seasonDirCache map[string]string,
 	seasonDirRenameCache map[string]*moplan.PlanAction,
 ) error {
 	ext := rules.FileExtension(entry.item.Name)
@@ -339,43 +343,55 @@ func (p *Planner) planGroupFile(
 		return nil
 	}
 
-	parsedForTag := entry.fileParsed
-	if p.alignMediaTags {
-		bkSeason := 0
-		if group.isTV && currentSeason != nil {
-			bkSeason = *currentSeason
+	var newFilename string
+	if p.keepOriginalName {
+		newFilename = entry.item.Name
+	} else {
+		parsedForTag := entry.fileParsed
+		if p.alignMediaTags {
+			bkSeason := 0
+			if group.isTV && currentSeason != nil {
+				bkSeason = *currentSeason
+			}
+			bk := bucketKey{season: bkSeason, ext: ext}
+			if bucketDefaults, ok := alignDefaults[bk]; ok {
+				parsedForTag = rules.MergeAlignedMediaTags(parsedForTag, bucketDefaults)
+			}
 		}
-		bk := bucketKey{season: bkSeason, ext: ext}
-		if bucketDefaults, ok := alignDefaults[bk]; ok {
-			parsedForTag = rules.MergeAlignedMediaTags(parsedForTag, bucketDefaults)
-		}
-	}
-	mediaInfoTag := rules.BuildMediaInfoTags(parsedForTag, p.mediaTagOrder)
+		mediaInfoTag := rules.BuildMediaInfoTags(parsedForTag, p.mediaTagOrder)
 
-	fileInfo := rules.ParsedMedia{
-		Title:   group.displayTitle,
-		Year:    group.year,
-		Season:  currentSeason,
-		Episode: currentEpisode,
+		fileInfo := rules.ParsedMedia{
+			Title:   group.displayTitle,
+			Year:    group.year,
+			Season:  currentSeason,
+			Episode: currentEpisode,
+		}
+		base := rules.BuildTargetFilename(fileInfo, p.marker, group.match.tmdbID)
+		if base == "" {
+			p.skip(entry.item, "无法生成新名")
+			return nil
+		}
+		newBase := rules.SanitizeFilename(base)
+		if entry.specialLabel != "" && !strings.Contains(group.displayTitle, entry.specialLabel) {
+			newBase += " " + entry.specialLabel
+		}
+		if entry.partLabel != "" {
+			newBase += " " + entry.partLabel
+		}
+		newFilename = composeFilename(newBase, mediaInfoTag, ext)
+		newFilename = rules.FitFilenameBytes(newFilename, p.tmdbLang)
 	}
-	base := rules.BuildTargetFilename(fileInfo, p.marker, group.match.tmdbID)
-	if base == "" {
-		p.skip(entry.item, "无法生成新名")
-		return nil
-	}
-	newBase := rules.SanitizeFilename(base)
-	if entry.specialLabel != "" && !strings.Contains(group.displayTitle, entry.specialLabel) {
-		newBase += " " + entry.specialLabel
-	}
-	if entry.partLabel != "" {
-		newBase += " " + entry.partLabel
-	}
-	newFilename := composeFilename(newBase, mediaInfoTag, ext)
-	newFilename = rules.FitFilenameBytes(newFilename, p.tmdbLang)
 	newMetaBase := stripExt(newFilename, ext)
 
 	isRename := p.actionType == "rename"
 	targetParent, deps := p.resolveGroupFileTarget(key, entry, group, currentSeason, seasonDirCache)
+	targetDirChain := p.targetDirChainForPreview(targetParent, entry.sourceDirID, entry.sourceDirName)
+	targetDirName := ""
+	if len(targetDirChain) > 0 {
+		targetDirName = targetDirChain[len(targetDirChain)-1]
+	} else {
+		targetDirName = p.targetDirNameForPreview(targetParent, entry.sourceDirID, entry.sourceDirName)
+	}
 	mode := "move"
 	if isRename {
 		mode = "rename"
@@ -397,12 +413,15 @@ func (p *Planner) planGroupFile(
 		Confidence:     group.match.confidenceOr(0.6, group.match.tmdbID),
 		DependsOn:      deps,
 		Metadata: mergeMeta(map[string]any{
-			"tmdb_id":    group.match.tmdbID,
-			"media_kind": key.mediaKind,
-			"title":      group.shortTitle,
-			"mode":       mode,
-			"season":     currentSeason,
-			"episode":    currentEpisode,
+			"tmdb_id":            group.match.tmdbID,
+			"media_kind":         key.mediaKind,
+			"title":              group.shortTitle,
+			"mode":               mode,
+			"keep_original_name": p.keepOriginalName,
+			"target_dir_name":    targetDirName,
+			"target_dir_chain":   targetDirChain,
+			"season":             currentSeason,
+			"episode":            currentEpisode,
 		}, group.metadata),
 	})
 	if seasonDirRename != nil {
@@ -464,7 +483,7 @@ func (p *Planner) resolveGroupFileTarget(
 	entry batchEntry,
 	group plannedGroup,
 	currentSeason *int,
-	seasonDirCache map[int]string,
+	seasonDirCache map[string]string,
 ) (string, []string) {
 	targetParent := entry.sourceDirID
 	var deps []string
@@ -473,11 +492,11 @@ func (p *Planner) resolveGroupFileTarget(
 		isScattered := p.renameNeedsWorkFolder(entry)
 		if needsTVSeasonPlacement {
 			workDirRef := p.renameWorkDirRefForSeasonPlacement(key, entry, group.folderName)
-			targetParent, deps = p.resolveTargetParentForMove(workDirRef, group.isTV, currentSeason, seasonDirCache)
+			targetParent, deps = p.resolveTargetParentForMove(workDirRef, group.isTV, currentSeason, entry.sourceDirName, seasonDirCache)
 		} else if isScattered {
 			subWorkRef := p.ensureDirAction(entry.sourceDirID, group.folderName)
 			if group.isTV {
-				targetParent, deps = p.resolveTargetParentForMove(subWorkRef, group.isTV, currentSeason, seasonDirCache)
+				targetParent, deps = p.resolveTargetParentForMove(subWorkRef, group.isTV, currentSeason, entry.sourceDirName, seasonDirCache)
 			} else {
 				targetParent = subWorkRef
 				if strings.HasPrefix(subWorkRef, "ref:") {
@@ -488,7 +507,7 @@ func (p *Planner) resolveGroupFileTarget(
 			targetParent = chooseStr(key.dirID, entry.sourceDirID)
 		}
 	} else {
-		targetParent, deps = p.resolveTargetParentForMove(group.targetWorkRef, group.isTV, currentSeason, seasonDirCache)
+		targetParent, deps = p.resolveTargetParentForMove(group.targetWorkRef, group.isTV, currentSeason, entry.sourceDirName, seasonDirCache)
 	}
 
 	return targetParent, deps
@@ -620,6 +639,81 @@ func (p *Planner) renameWorkDirRefForSeasonPlacement(key groupKey, entry batchEn
 	return p.ensureDirAction(entry.sourceDirID, newFolderName)
 }
 
+func (p *Planner) targetDirNameForPreview(parentRef, sourceDirID, sourceDirName string) string {
+	ref := strings.TrimSpace(parentRef)
+	if strings.HasPrefix(ref, "ref:") {
+		id := strings.TrimPrefix(ref, "ref:")
+		for _, action := range p.actions {
+			if action.ID != id {
+				continue
+			}
+			if action.Kind == moplan.ActionKindEnsureDir || action.Kind == moplan.ActionKindMoveAndRenameDir {
+				return action.TargetName
+			}
+		}
+	}
+	if ref != "" && ref == sourceDirID {
+		return strings.TrimSpace(sourceDirName)
+	}
+	return ""
+}
+
+// targetDirChainForPreview 返回文件目标父目录从根到叶的完整目录名链。
+// 目录动作用 ref:<id> 互相引用，沿着 TargetParentID 回溯即可还原层级；
+// 若父目录直接是源目录（整体移动优化），则退化为该源目录名。
+func (p *Planner) targetDirChainForPreview(parentRef, sourceDirID, sourceDirName string) []string {
+	ref := strings.TrimSpace(parentRef)
+	chain := make([]string, 0, 3)
+	seen := make(map[string]bool)
+	for strings.HasPrefix(ref, "ref:") {
+		id := strings.TrimPrefix(ref, "ref:")
+		if id == "" || seen[id] {
+			break
+		}
+		seen[id] = true
+		found := false
+		for _, action := range p.actions {
+			if action.ID != id {
+				continue
+			}
+			if action.Kind == moplan.ActionKindEnsureDir || action.Kind == moplan.ActionKindMoveAndRenameDir {
+				name := strings.TrimSpace(action.TargetName)
+				if name != "" {
+					chain = append([]string{name}, chain...)
+				}
+				ref = strings.TrimSpace(action.TargetParentID)
+				found = true
+			}
+			break
+		}
+		if !found {
+			break
+		}
+	}
+	if len(chain) == 0 && ref != "" && ref == sourceDirID {
+		if name := strings.TrimSpace(sourceDirName); name != "" {
+			chain = append(chain, name)
+		}
+	}
+	return chain
+}
+
+func (p *Planner) workDirNameForKey(key groupKey, items []batchEntry, generated string) string {
+	if !p.keepOriginalName || p.actionType != "move" {
+		return generated
+	}
+	if name := strings.TrimSpace(key.dirName); name != "" && key.dirID != "" && key.dirID != p.parentID {
+		return name
+	}
+	for _, entry := range items {
+		name := strings.TrimSpace(entry.sourceDirName)
+		if name != "" && entry.sourceDirID != "" && entry.sourceDirID != p.parentID {
+			return name
+		}
+	}
+	return generated
+}
+
 func chooseTargetDirName(needsRename bool, oldName, newName string) string {
 	if needsRename {
 		return newName
@@ -687,6 +781,8 @@ func (p *Planner) buildReason(key groupKey, tmdbID, displayTitle string, season,
 	}
 	if renameOnly {
 		bits = append(bits, "原地重命名")
+	} else if p.keepOriginalName {
+		bits = append(bits, "仅移动·不重命名")
 	} else {
 		bits = append(bits, "移动并重命名")
 	}

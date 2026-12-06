@@ -1,0 +1,1 @@
+import{L as e,w as t}from"./index-BySJcuBW.js";async function n(n){try{let t=await n(),r=t.api_ok??t.ok,i=t.image_ok??!0;r&&i?e.success(`TMDB 连通正常：API ✓ 图片 ✓`):r?e.error(`TMDB 部分异常：API ✓ 图片 ×`):i?e.error(`TMDB 部分异常：API × 图片 ✓`):e.error(`TMDB 全部异常：API × 图片 ×`)}catch(n){e.error(t(n,`TMDB 测试失败`))}}export{n as t};

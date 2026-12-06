@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -20,39 +21,51 @@ type mediaOrganizeTaskDTO struct {
 	Status        string         `json:"status"`
 	LastRunAt     string         `json:"last_run_at,omitempty"`
 	LastRunResult any            `json:"last_run_result,omitempty"`
-	CreatedAt     string         `json:"created_at,omitempty"`
-	UpdatedAt     string         `json:"updated_at,omitempty"`
-	IsRunning     bool           `json:"is_running"`
+	// NextRunAt 定时任务的下一次执行时间（未启用定时为空）。
+	NextRunAt string `json:"next_run_at,omitempty"`
+	CreatedAt string `json:"created_at,omitempty"`
+	UpdatedAt string `json:"updated_at,omitempty"`
+	IsRunning bool   `json:"is_running"`
 }
 
 type mediaOrganizeTaskCreateDTO struct {
-	TaskName          string `json:"task_name"`
-	AccountID         int64  `json:"account_id"`
-	TargetDirectory   string `json:"target_directory"`
-	TargetDirectoryID string `json:"target_directory_id"`
-	ActionType        string `json:"action_type"`
-	TargetRoot        string `json:"target_root"`
-	TargetRootID      string `json:"target_root_id"`
-	MediaType         string `json:"media_type"`
-	RenameMarker      string `json:"rename_marker"`
-	UseTmdb           bool   `json:"use_tmdb"`
-	OverwriteExisting bool   `json:"overwrite_existing"`
-	Recursive         bool   `json:"recursive"`
+	TaskName                string `json:"task_name"`
+	AccountID               int64  `json:"account_id"`
+	TargetDirectory         string `json:"target_directory"`
+	TargetDirectoryID       string `json:"target_directory_id"`
+	ActionType              string `json:"action_type"`
+	TargetRoot              string `json:"target_root"`
+	TargetRootID            string `json:"target_root_id"`
+	TargetAccountID         int64  `json:"target_account_id"`
+	DeleteSource            bool   `json:"delete_source_after_transfer"`
+	KeepOriginalName        bool   `json:"keep_original_name"`
+	ScheduleEnabled         bool   `json:"schedule_enabled"`
+	ScheduleIntervalMinutes int    `json:"schedule_interval_minutes"`
+	MediaType               string `json:"media_type"`
+	RenameMarker            string `json:"rename_marker"`
+	UseTmdb                 bool   `json:"use_tmdb"`
+	OverwriteExisting       bool   `json:"overwrite_existing"`
+	Recursive               bool   `json:"recursive"`
 }
 
 type mediaOrganizeTaskUpdateDTO struct {
-	TaskName          *string `json:"task_name"`
-	AccountID         *int64  `json:"account_id"`
-	TargetDirectory   *string `json:"target_directory"`
-	TargetDirectoryID *string `json:"target_directory_id"`
-	ActionType        *string `json:"action_type"`
-	TargetRoot        *string `json:"target_root"`
-	TargetRootID      *string `json:"target_root_id"`
-	MediaType         *string `json:"media_type"`
-	RenameMarker      *string `json:"rename_marker"`
-	UseTmdb           *bool   `json:"use_tmdb"`
-	OverwriteExisting *bool   `json:"overwrite_existing"`
-	Recursive         *bool   `json:"recursive"`
+	TaskName                *string `json:"task_name"`
+	AccountID               *int64  `json:"account_id"`
+	TargetDirectory         *string `json:"target_directory"`
+	TargetDirectoryID       *string `json:"target_directory_id"`
+	ActionType              *string `json:"action_type"`
+	TargetRoot              *string `json:"target_root"`
+	TargetRootID            *string `json:"target_root_id"`
+	TargetAccountID         *int64  `json:"target_account_id"`
+	DeleteSource            *bool   `json:"delete_source_after_transfer"`
+	KeepOriginalName        *bool   `json:"keep_original_name"`
+	ScheduleEnabled         *bool   `json:"schedule_enabled"`
+	ScheduleIntervalMinutes *int    `json:"schedule_interval_minutes"`
+	MediaType               *string `json:"media_type"`
+	RenameMarker            *string `json:"rename_marker"`
+	UseTmdb                 *bool   `json:"use_tmdb"`
+	OverwriteExisting       *bool   `json:"overwrite_existing"`
+	Recursive               *bool   `json:"recursive"`
 }
 
 func (h *Handler) listMediaOrganizeTasks(w http.ResponseWriter, r *http.Request) {
@@ -85,18 +98,23 @@ func (h *Handler) createMediaOrganizeTask(w http.ResponseWriter, r *http.Request
 		actionType = "move"
 	}
 	cfg := mediaorganize.NormalizeTaskConfig(map[string]any{
-		"task_name":           strings.TrimSpace(in.TaskName),
-		"account_id":          strconv.FormatInt(in.AccountID, 10),
-		"target_directory":    in.TargetDirectory,
-		"target_directory_id": in.TargetDirectoryID,
-		"action_type":         actionType,
-		"target_root":         in.TargetRoot,
-		"target_root_id":      in.TargetRootID,
-		"media_type":          defaultString(in.MediaType, "auto"),
-		"rename_marker":       in.RenameMarker,
-		"use_tmdb":            in.UseTmdb,
-		"overwrite_existing":  in.OverwriteExisting,
-		"recursive":           in.Recursive,
+		"task_name":                    strings.TrimSpace(in.TaskName),
+		"account_id":                   strconv.FormatInt(in.AccountID, 10),
+		"target_directory":             in.TargetDirectory,
+		"target_directory_id":          in.TargetDirectoryID,
+		"action_type":                  actionType,
+		"target_root":                  in.TargetRoot,
+		"target_root_id":               in.TargetRootID,
+		"target_account_id":            strconv.FormatInt(in.TargetAccountID, 10),
+		"delete_source_after_transfer": in.DeleteSource,
+		"keep_original_name":           in.KeepOriginalName,
+		"schedule_enabled":             in.ScheduleEnabled,
+		"schedule_interval_minutes":    in.ScheduleIntervalMinutes,
+		"media_type":                   defaultString(in.MediaType, "auto"),
+		"rename_marker":                in.RenameMarker,
+		"use_tmdb":                     in.UseTmdb,
+		"overwrite_existing":           in.OverwriteExisting,
+		"recursive":                    in.Recursive,
 	})
 	cfgBytes, _ := json.Marshal(cfg)
 	task, err := h.mediaOrganize.CreateTask(r.Context(), &domain.MediaOrganizeTask{
@@ -151,9 +169,22 @@ func (h *Handler) updateMediaOrganizeTask(w http.ResponseWriter, r *http.Request
 	applyOptionalString(cfg, "target_root_id", in.TargetRootID)
 	applyOptionalString(cfg, "media_type", in.MediaType)
 	applyOptionalString(cfg, "rename_marker", in.RenameMarker)
+	applyOptionalBool(cfg, "keep_original_name", in.KeepOriginalName)
 	applyOptionalBool(cfg, "use_tmdb", in.UseTmdb)
 	applyOptionalBool(cfg, "overwrite_existing", in.OverwriteExisting)
 	applyOptionalBool(cfg, "recursive", in.Recursive)
+	if in.TargetAccountID != nil {
+		cfg["target_account_id"] = strconv.FormatInt(*in.TargetAccountID, 10)
+	}
+	if in.DeleteSource != nil {
+		cfg["delete_source_after_transfer"] = *in.DeleteSource
+	}
+	if in.ScheduleEnabled != nil {
+		cfg["schedule_enabled"] = *in.ScheduleEnabled
+	}
+	if in.ScheduleIntervalMinutes != nil {
+		cfg["schedule_interval_minutes"] = *in.ScheduleIntervalMinutes
+	}
 
 	cfg = mediaorganize.NormalizeTaskConfig(cfg)
 	cfgBytes, _ := json.Marshal(cfg)
@@ -325,6 +356,8 @@ func (h *Handler) getMediaOrganizeLogs(w http.ResponseWriter, r *http.Request) {
 	if len(task.LastRunResult) > 0 {
 		_ = json.Unmarshal(task.LastRunResult, &lastRunResult)
 	}
+	// 面板每秒轮询日志，禁止浏览器/中间层缓存旧的空响应。
+	w.Header().Set("Cache-Control", "no-store")
 	writeOK(w, map[string]any{
 		"logs":            h.mediaOrganize.GetLogs(taskID),
 		"status":          task.Status,
@@ -489,10 +522,28 @@ func toMediaOrganizeTaskDTO(task *domain.MediaOrganizeTask, running bool) mediaO
 		Status:        task.Status,
 		LastRunAt:     FormatAPITime(task.LastRunAt),
 		LastRunResult: lastRunResult,
+		NextRunAt:     FormatAPITime(nextScheduleRunAt(task, cfg)),
 		CreatedAt:     FormatAPITime(task.CreatedAt),
 		UpdatedAt:     FormatAPITime(task.UpdatedAt),
 		IsRunning:     running,
 	}
+}
+
+// nextScheduleRunAt 计算下次定时执行时间；与 mediaorganize.Service 的到期
+// 基准一致：上次执行时间 + 间隔，从未执行过则以当前时间近似（仅供展示）。
+func nextScheduleRunAt(task *domain.MediaOrganizeTask, cfg map[string]any) time.Time {
+	if !mediaorganize.CfgScheduleEnabled(cfg) {
+		return time.Time{}
+	}
+	interval := time.Duration(mediaorganize.CfgScheduleIntervalMinutes(cfg)) * time.Minute
+	if interval <= 0 {
+		return time.Time{}
+	}
+	base := task.LastRunAt
+	if base.IsZero() {
+		base = time.Now()
+	}
+	return base.Add(interval)
 }
 
 func decodeMediaOrganizeConfig(raw json.RawMessage) (map[string]any, error) {

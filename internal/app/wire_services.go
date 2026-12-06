@@ -79,7 +79,6 @@ func wireServices(cfg config.Config, logs *logx.Manager, st *storeBundle, core *
 	retentionSvc, retentionCoord := wireCacheRetention(st, fileSvc, core.cache, core.bus, logs)
 	aiOrganizeSvc := aiorganize.New(st.settings)
 	classifyOrganizeSvc := classifyorganize.New(st.settings)
-	mediaOrganizeSvc := wireMediaOrganize(st, fileSvc, logs, cfg.DataDir, aiOrganizeSvc, classifyOrganizeSvc)
 	strmScrapeSvc := strmscrape.New(strmscrape.Options{
 		Strm:     strmSvc,
 		Settings: st.settings,
@@ -88,12 +87,6 @@ func wireServices(cfg config.Config, logs *logx.Manager, st *storeBundle, core *
 		StrmDir:  cfg.StrmDir,
 		Log:      logs.For(logx.ModuleSystem),
 	})
-	strmSvc.SetOrganizeBusyChecker(mediaOrganizeSvc)
-	strmSvc.SetRetentionBusyChecker(retentionSvc)
-	strmSvc.SetStartupGate(startupGate)
-	retentionSvc.SetStrmBusyChecker(strmSvc)
-	retentionSvc.SetOrganizeBusyChecker(mediaOrganizeSvc)
-	retentionSvc.SetStartupGate(startupGate)
 	fuseReadCache := wireFuseReadCacheOrNil(context.Background(), cfg, logs, st, core.bus)
 	offlineDownloadSvc := offlinedownload.New(offlinedownload.Options{
 		Exec:     core.exec,
@@ -127,7 +120,6 @@ func wireServices(cfg config.Config, logs *logx.Manager, st *storeBundle, core *
 		strm:      coord,
 		strmSvc:   strmSvc,
 		retention: retentionCoord,
-		media:     mediaOrganizeSvc,
 		favorites: favoritesSvc,
 		offline:   offlineDownloadSvc,
 	}
@@ -175,6 +167,17 @@ func wireServices(cfg config.Config, logs *logx.Manager, st *storeBundle, core *
 		Uploads: uploadSvc,
 		Log:     logs.For(logx.ModuleAPI),
 	})
+	// 整理服务依赖跨盘传输能力（跨盘整理），因此放在 crossTransferSvc 之后构造。
+	mediaOrganizeSvc := wireMediaOrganize(st, fileSvc, logs, cfg.DataDir, aiOrganizeSvc, classifyOrganizeSvc, crossTransferSvc)
+	lifecycle.media = mediaOrganizeSvc
+	strmSvc.SetOrganizeBusyChecker(mediaOrganizeSvc)
+	strmSvc.SetRetentionBusyChecker(retentionSvc)
+	strmSvc.SetStartupGate(startupGate)
+	retentionSvc.SetStrmBusyChecker(strmSvc)
+	retentionSvc.SetOrganizeBusyChecker(mediaOrganizeSvc)
+	retentionSvc.SetStartupGate(startupGate)
+	// 定时整理在系统就绪（认证巡检完成）后再派发。
+	mediaOrganizeSvc.SetStartupGate(startupGate)
 	embyProxySvc := embyproxy.New(embyproxy.Options{
 		Settings: st.settings,
 		Playback: playbackSvc,

@@ -221,16 +221,33 @@ func (h *Handler) streamCrossTransferNDJSON(w http.ResponseWriter, r *http.Reque
 }
 
 type crossTransferPlainEnqueueReq struct {
-	SourceAccountID   int64                     `json:"source_account_id"`
-	SourceAccountName string                    `json:"source_account_name"`
-	SourceDriverType  string                    `json:"source_driver_type"`
-	TargetAccountID   int64                     `json:"target_account_id"`
-	TargetAccountName string                    `json:"target_account_name"`
-	TargetDriverType  string                    `json:"target_driver_type"`
-	TargetParentID    string                    `json:"target_parent_id"`
-	TargetDisplayPath string                    `json:"target_display_path"`
-	Sources           []crossTransferScanSource `json:"sources"`
-	Conflict          string                    `json:"conflict"`
+	SourceAccountID   int64                       `json:"source_account_id"`
+	SourceAccountName string                      `json:"source_account_name"`
+	SourceDriverType  string                      `json:"source_driver_type"`
+	TargetAccountID   int64                       `json:"target_account_id"`
+	TargetAccountName string                      `json:"target_account_name"`
+	TargetDriverType  string                      `json:"target_driver_type"`
+	TargetParentID    string                      `json:"target_parent_id"`
+	TargetDisplayPath string                      `json:"target_display_path"`
+	Sources           []crossTransferScanSource   `json:"sources"`
+	// Files 非空时按文件清单入队（文件级勾选），为空时按 Sources 整树枚举。
+	Files    []crossTransferTransferFile `json:"files"`
+	Conflict string                      `json:"conflict"`
+}
+
+func (r crossTransferPlainEnqueueReq) plainFiles() []crosstransfer.TransferFile {
+	files := make([]crosstransfer.TransferFile, 0, len(r.Files))
+	for _, f := range r.Files {
+		files = append(files, crosstransfer.TransferFile{
+			SourceFileID: f.SourceFileID,
+			RelPath:      f.RelPath,
+			RelDir:       f.RelDir,
+			Name:         f.Name,
+			Size:         f.Size,
+			Hash:         f.Hash,
+		})
+	}
+	return files
 }
 
 // crossTransferPlainEnqueue 跨盘普传：服务端枚举源目录后直接创建持久化 relay 任务，
@@ -255,6 +272,7 @@ func (h *Handler) crossTransferPlainEnqueue(w http.ResponseWriter, r *http.Reque
 		TargetParentID:    req.TargetParentID,
 		TargetDisplayPath: req.TargetDisplayPath,
 		Sources:           sources,
+		Files:             req.plainFiles(),
 		Conflict:          req.Conflict,
 	})
 	if err != nil {
@@ -280,7 +298,7 @@ func (h *Handler) crossTransferPlainEnqueueStream(w http.ResponseWriter, r *http
 			SourceDriverType: req.SourceDriverType, TargetAccountID: req.TargetAccountID,
 			TargetAccountName: req.TargetAccountName, TargetDriverType: req.TargetDriverType,
 			TargetParentID: req.TargetParentID, TargetDisplayPath: req.TargetDisplayPath,
-			Sources: toScanRoots(req.Sources), Conflict: req.Conflict,
+			Sources: toScanRoots(req.Sources), Files: req.plainFiles(), Conflict: req.Conflict,
 		}, emit)
 	})
 }

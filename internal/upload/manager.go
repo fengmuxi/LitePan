@@ -176,10 +176,18 @@ func (m *Manager) createBatch(ctx context.Context, params []CreateParams) ([]*Ta
 	}
 	result := make([]*Task, len(prepared))
 	created := make([]*taskState, 0, len(prepared))
+	retired := make([]*taskState, 0)
 	for i, p := range prepared {
 		if existing := m.findByClientTaskIDLocked(p.ClientTaskID); existing != nil {
-			result[i] = m.snapshot(existing)
-			continue
+			if p.DedupeActiveOnly && !isDedupableUploadStatus(existing.Status) {
+				// 终态任务占用同一个键会阻断失败重试/下一轮入队；先让它退役，
+				// 再按同键创建新任务。退役状态随后落盘，重启后也不会抢回索引。
+				m.retireClientTaskIDLocked(existing)
+				retired = append(retired, existing)
+			} else {
+				result[i] = m.snapshot(existing)
+				continue
+			}
 		}
 		st := m.newTaskStateLocked(p)
 		m.addTaskLocked(st)
@@ -188,6 +196,9 @@ func (m *Manager) createBatch(ctx context.Context, params []CreateParams) ([]*Ta
 	}
 	m.mu.Unlock()
 
+	for _, st := range retired {
+		_ = m.persistTask(st)
+	}
 	persisted := make([]string, 0, len(created))
 	for _, st := range created {
 		if err := m.persistTask(st); err != nil {
@@ -343,33 +354,36 @@ func (m *Manager) newTaskStateLocked(p CreateParams) *taskState {
 	}
 	st := &taskState{
 		Task: Task{
-			TaskID:            id,
-			ClientTaskID:      p.ClientTaskID,
-			BatchID:           strings.TrimSpace(p.BatchID),
-			BatchName:         strings.TrimSpace(p.BatchName),
-			AccountID:         p.AccountID,
-			AccountName:       p.AccountName,
-			DriverType:        p.DriverType,
-			FileName:          name,
-			SourceType:        sourceType,
-			SourceAccountID:   p.SourceAccountID,
-			SourceAccountName: p.SourceAccountName,
-			SourceDriverType:  p.SourceDriverType,
-			SourceFileID:      p.SourceFileID,
-			RelPath:           p.RelPath,
-			RelDir:            p.RelDir,
-			TargetPath:        p.TargetPath,
-			TargetDisplayPath: p.TargetDisplayPath,
-			Status:            StatusPending,
-			Phase:             phase,
-			Message:           message,
-			CleanupLocalMode:  cleanupLocalMode,
-			CleanupLocalPath:  cleanupLocalPath,
-			TotalBytes:        p.TotalBytes,
-			QueueOrder:        order,
-			CreatedAt:         timeutil.UnixFloat(now),
-			UpdatedAt:         timeutil.UnixFloat(now),
-			Result:            initialResult,
+			TaskID:                id,
+			ClientTaskID:          p.ClientTaskID,
+			BatchID:               strings.TrimSpace(p.BatchID),
+			BatchName:             strings.TrimSpace(p.BatchName),
+			AccountID:             p.AccountID,
+			AccountName:           p.AccountName,
+			DriverType:            p.DriverType,
+			FileName:              name,
+			SourceType:            sourceType,
+			SourceAccountID:       p.SourceAccountID,
+			SourceAccountName:     p.SourceAccountName,
+			SourceDriverType:      p.SourceDriverType,
+			SourceFileID:          p.SourceFileID,
+			SourceParentID:        p.SourceParentID,
+			DeleteSourceOnSuccess: p.DeleteSourceOnSuccess,
+			SourceCleanupDirs:     p.SourceCleanupDirs,
+			RelPath:               p.RelPath,
+			RelDir:                p.RelDir,
+			TargetPath:            p.TargetPath,
+			TargetDisplayPath:     p.TargetDisplayPath,
+			Status:                StatusPending,
+			Phase:                 phase,
+			Message:               message,
+			CleanupLocalMode:      cleanupLocalMode,
+			CleanupLocalPath:      cleanupLocalPath,
+			TotalBytes:            p.TotalBytes,
+			QueueOrder:            order,
+			CreatedAt:             timeutil.UnixFloat(now),
+			UpdatedAt:             timeutil.UnixFloat(now),
+			Result:                initialResult,
 		},
 		localPath:      localPath,
 		conflictPolicy: p.ConflictPolicy,
@@ -455,6 +469,22 @@ func (m *Manager) CreateServerLocalTasks(ctx context.Context, params []ServerLoc
 		result[preparedIndexes[i]] = task
 	}
 	return result, nil
+}
+
+// retireClientTaskIDLocked 让已终态任务释放 ClientTaskID 索引。
+// 调用方负责在解锁后 persistTask，避免重启后旧任务重新占用该键。
+func (m *Manager) retireClientTaskIDLocked(st *taskState) {
+	if st == nil {
+		return
+	}
+	clientTaskID := normalizeClientTaskID(st.ClientTaskID)
+	if clientTaskID == "" {
+		return
+	}
+	if m.clientTaskIndex[clientTaskID] == st.TaskID {
+		delete(m.clientTaskIndex, clientTaskID)
+	}
+	st.ClientTaskID = clientTaskID + ":retired:" + st.TaskID
 }
 
 func (m *Manager) findByClientTaskIDLocked(clientTaskID string) *taskState {

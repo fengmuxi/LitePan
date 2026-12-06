@@ -12,12 +12,16 @@ import (
 )
 
 func (s *Service) originalLinkHolder(accountID int64, fileID string, res Resolved) *linkHolder {
+	size := res.File.Size
+	if size <= 0 {
+		size = res.Link.Size
+	}
 	return &linkHolder{
 		svc:         s,
 		link:        res.Link,
 		accountID:   accountID,
 		fileID:      fileID,
-		refreshLeft: transferRefreshes,
+		refreshLeft: transferRefreshBudget(size),
 	}
 }
 

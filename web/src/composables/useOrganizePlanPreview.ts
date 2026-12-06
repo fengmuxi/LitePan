@@ -8,7 +8,10 @@ export interface PlanActionMeta {
   title?: string;
   se?: string;
   mode?: string;
+  targetDir?: string;
+  dirChain: string[];
   conf: number;
+  confLabel: string;
   confLow: boolean;
 }
 
@@ -24,13 +27,33 @@ export interface PlanGroupRow {
     count: number;
     expanded: boolean;
     samplePattern: { oldPattern: string; newPattern: string };
+    sampleAction?: MediaOrganizePlanAction;
   };
+}
+
+export interface PlanDirNode {
+  key: string;
+  name: string;
+  path: string[];
+  rows: PlanGroupRow[];
+  children: PlanDirNode[];
+  actionCount: number;
+  expanded: boolean;
+}
+
+export interface PlanTreeRow {
+  type: "dir" | "action" | "range";
+  key: string;
+  depth: number;
+  dir?: PlanDirNode;
+  row?: PlanGroupRow;
 }
 
 export interface PlanGroup {
   key: string;
   tmdbId: string;
   tmdbUrl: string;
+  tmdbInherited: boolean;
   aiAssisted: boolean;
   classificationLabel: string;
   classificationDegraded: boolean;
@@ -44,6 +67,7 @@ export interface PlanGroup {
   actionCount: number;
   expanded: boolean;
   rows: PlanGroupRow[];
+  treeRows: PlanTreeRow[];
 }
 
 export interface PlanNeedsMatch {
@@ -103,6 +127,112 @@ function patternOf(name: string, season: number | null, episode: number | null) 
   return name;
 }
 
+function actionDirChain(action: MediaOrganizePlanAction | undefined): string[] {
+  if (!action) return [];
+  const md = (action.metadata ?? {}) as Record<string, unknown>;
+  const raw = md.target_dir_chain;
+  if (Array.isArray(raw)) {
+    const chain = raw.map((v) => String(v).trim()).filter(Boolean);
+    if (chain.length) return chain;
+  }
+  const leaf = String(md.target_dir_name ?? "").trim();
+  return leaf ? [leaf] : [];
+}
+
+function rowRepresentativeAction(row: PlanGroupRow): MediaOrganizePlanAction | undefined {
+  return row.action ?? row.range?.sampleAction;
+}
+
+function rowDirChain(row: PlanGroupRow): string[] {
+  return actionDirChain(rowRepresentativeAction(row));
+}
+
+function rowCount(row: PlanGroupRow): number {
+  return row.type === "range" ? row.range?.count ?? 0 : 1;
+}
+
+function buildPlanTreeRows(
+  rows: PlanGroupRow[],
+  groupTitleNew: string,
+  expanded: Record<string, boolean>,
+): PlanTreeRow[] {
+  const rootRows: PlanGroupRow[] = [];
+  const roots: PlanDirNode[] = [];
+  const rootTitle = groupTitleNew.trim();
+
+  for (const row of rows) {
+    const path = rowDirChain(row)
+      .map((segment) => segment.trim())
+      .filter(Boolean);
+    if (path.length && path[0] === rootTitle) path.shift();
+    if (!path.length) {
+      rootRows.push(row);
+      continue;
+    }
+
+    let siblings = roots;
+    let parentPath: string[] = [];
+    let target: PlanDirNode | undefined;
+    for (const name of path) {
+      parentPath = [...parentPath, name];
+      const key = parentPath.join("\u0000");
+      target = siblings.find((node) => node.key === key);
+      if (!target) {
+        target = {
+          key,
+          name,
+          path: parentPath,
+          rows: [],
+          children: [],
+          actionCount: 0,
+          expanded: expanded[key] !== false,
+        };
+        siblings.push(target);
+      }
+      siblings = target.children;
+    }
+    if (target) {
+      target.rows.push(row);
+    }
+  }
+
+  const aggregateCount = (node: PlanDirNode): number => {
+    const own = node.rows.reduce((sum, row) => sum + rowCount(row), 0);
+    const children = node.children.reduce((sum, child) => sum + aggregateCount(child), 0);
+    node.actionCount = own + children;
+    return node.actionCount;
+  };
+  roots.forEach(aggregateCount);
+
+  const out: PlanTreeRow[] = [];
+  for (const row of rootRows) {
+    out.push({
+      type: row.type,
+      key: `root-${row.type}-${row.action?.id ?? row.range?.key ?? out.length}`,
+      depth: 0,
+      row,
+    });
+  }
+
+  const walk = (nodes: PlanDirNode[], depth: number) => {
+    for (const node of nodes) {
+      out.push({ type: "dir", key: `dir-${node.key}`, depth, dir: node });
+      if (!node.expanded) continue;
+      for (const row of node.rows) {
+        out.push({
+          type: row.type,
+          key: `${node.key}-${row.type}-${row.action?.id ?? row.range?.key ?? out.length}`,
+          depth: depth + 1,
+          row,
+        });
+      }
+      walk(node.children, depth + 1);
+    }
+  };
+  walk(roots, 0);
+  return out;
+}
+
 export function planActionMeta(action: MediaOrganizePlanAction | undefined): PlanActionMeta {
   const md = (action?.metadata ?? {}) as Record<string, unknown>;
   const conf = Math.round((action?.confidence ?? 0) * 100);
@@ -113,7 +243,9 @@ export function planActionMeta(action: MediaOrganizePlanAction | undefined): Pla
       isDir: true,
       typeLabel: "目录",
       dirLabel: kindLabel === "season_dir_rename" ? "季目录标准化" : "目录改名",
+      dirChain: [],
       conf,
+      confLabel: "识别",
       confLow,
     };
   }
@@ -125,13 +257,24 @@ export function planActionMeta(action: MediaOrganizePlanAction | undefined): Pla
     se = `S${String(md.season).padStart(2, "0")}E${String(md.episode).padStart(2, "0")}`;
   }
   const isRename = md.mode ? md.mode === "rename" : action?.source_parent_id === action?.target_parent_id;
+  // 保留原名可能来自任务配置，也可能因为源名与目标名恰好一致（兼容旧计划）。
+  const keepOriginal =
+    !isRename &&
+    (md.keep_original_name === true ||
+      (!!action?.source_name && action.source_name === action.target_name));
+  const targetDir = String(md.target_dir_name ?? "").trim();
+  const dirChain = actionDirChain(action);
+  const confLabel = md.recognition_source === "ai" ? "AI 识别" : "文件名识别";
   return {
     isDir: false,
     typeLabel: isTv ? "剧集" : "电影",
     title,
     se,
-    mode: isRename ? "原地重命名" : "移动并重命名",
+    mode: isRename ? "原地重命名" : keepOriginal ? "仅移动·不重命名" : "移动并重命名",
+    targetDir,
+    dirChain,
     conf,
+    confLabel,
     confLow,
   };
 }
@@ -147,6 +290,7 @@ export function useOrganizePlanPreview() {
   const activeTab = ref<"plan" | "skip" | "match">("plan");
   const groupExpanded = ref<Record<string, boolean>>({});
   const rangeExpanded = ref<Record<string, boolean>>({});
+  const dirExpanded = ref<Record<string, boolean>>({});
   const skipExpandedReasons = ref<Record<string, boolean>>({});
   const skipShowAll = ref<Record<string, boolean>>({});
 
@@ -166,6 +310,7 @@ export function useOrganizePlanPreview() {
     scannedDirs.value = Number(plan?.diagnostics?.scanned_dirs ?? 0) || 0;
     groupExpanded.value = {};
     rangeExpanded.value = {};
+    dirExpanded.value = {};
     skipExpandedReasons.value = {};
     skipShowAll.value = {};
     activeTab.value = relocates.value.length === 0 && skipped.value.length > 0 ? "skip" : "plan";
@@ -285,6 +430,7 @@ export function useOrganizePlanPreview() {
                 oldPattern: formatCollapsedOldPattern(oldP, items, seasonKey),
                 newPattern: formatCollapsedNewPattern(newP, seasonKey),
               },
+              sampleAction: items[0],
             },
           });
           if (expanded) {
@@ -296,6 +442,10 @@ export function useOrganizePlanPreview() {
       out.push({
         key: g.key,
         tmdbId: g.tmdbId,
+        tmdbInherited: Boolean(g.tmdbId) &&
+          (tmdbStatus.value === "disabled_task" ||
+            tmdbStatus.value === "no_api_key" ||
+            tmdbStatus.value === "unreachable"),
         tmdbUrl: g.tmdbId
           ? `https://www.themoviedb.org/${
               [g.dirAction, ...g.actions].some((action) => action?.metadata?.media_kind === "tv")
@@ -331,6 +481,7 @@ export function useOrganizePlanPreview() {
         actionCount: g.actions.length + (g.dirAction ? 1 : 0),
         expanded: groupExpanded.value[g.key] === true,
         rows,
+        treeRows: buildPlanTreeRows(rows, titleNew, dirExpanded.value),
       });
     }
     return out;
@@ -342,6 +493,10 @@ export function useOrganizePlanPreview() {
 
   function toggleRange(rangeKey: string) {
     rangeExpanded.value = { ...rangeExpanded.value, [rangeKey]: !rangeExpanded.value[rangeKey] };
+  }
+
+  function toggleDir(dirKey: string) {
+    dirExpanded.value = { ...dirExpanded.value, [dirKey]: dirExpanded.value[dirKey] === false };
   }
 
   function toggleSkipReason(reason: string) {
@@ -369,6 +524,7 @@ export function useOrganizePlanPreview() {
     loadPlan,
     toggleGroup,
     toggleRange,
+    toggleDir,
     toggleSkipReason,
     showAllSkip,
     planActionMeta,

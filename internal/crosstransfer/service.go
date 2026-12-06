@@ -742,22 +742,25 @@ func (s *Service) ExecuteStream(ctx context.Context, in ExecuteInput, emit func(
 }
 
 type executeFileInput struct {
-	file              *TransferFile
-	methodID          string
-	targetAccountID   int64
-	targetParentID    string
-	dirCache          map[string]string
-	dirCreated        *[]createdTargetDir
-	nameCache         map[string]map[string]struct{}
-	duplicate         int
-	fallback          bool
-	sourceAccountID   int64
-	sourceAccountName string
-	sourceDriverType  string
-	targetAccountName string
-	targetDriverType  string
-	targetDisplayPath string
-	conflict          string
+	file                  *TransferFile
+	methodID              string
+	targetAccountID       int64
+	targetParentID        string
+	dirCache              map[string]string
+	dirCreated            *[]createdTargetDir
+	nameCache             map[string]map[string]struct{}
+	duplicate             int
+	fallback              bool
+	sourceAccountID       int64
+	sourceAccountName     string
+	sourceDriverType      string
+	targetAccountName     string
+	targetDriverType      string
+	targetDisplayPath     string
+	conflict              string
+	sourceParentID        string
+	deleteSourceOnSuccess bool
+	sourceCleanupDirs     []domain.SourceCleanupDir
 }
 
 func (s *Service) executeTransferFile(ctx context.Context, in executeFileInput) map[string]any {
@@ -838,20 +841,24 @@ func (s *Service) fallbackTransferResult(ctx context.Context, in executeFileInpu
 func (s *Service) enqueueRelayTask(ctx context.Context, in executeFileInput) error {
 	f := in.file
 	_, err := s.enqueueRelay(ctx, upload.CreateParams{
-		AccountID:         in.targetAccountID,
-		AccountName:       in.targetAccountName,
-		DriverType:        in.targetDriverType,
-		FileName:          f.Name,
-		SourceAccountID:   in.sourceAccountID,
-		SourceAccountName: in.sourceAccountName,
-		SourceDriverType:  in.sourceDriverType,
-		SourceFileID:      f.SourceFileID,
-		RelPath:           f.RelPath,
-		RelDir:            f.RelDir,
-		TargetPath:        in.targetParentID,
-		TargetDisplayPath: in.targetDisplayPath,
-		TotalBytes:        f.Size,
-		ConflictPolicy:    in.conflict,
+		AccountID:             in.targetAccountID,
+		AccountName:           in.targetAccountName,
+		DriverType:            in.targetDriverType,
+		FileName:              f.Name,
+		SourceType:            upload.SourceTypeCrossTransfer,
+		SourceAccountID:       in.sourceAccountID,
+		SourceAccountName:     in.sourceAccountName,
+		SourceDriverType:      in.sourceDriverType,
+		SourceFileID:          f.SourceFileID,
+		SourceParentID:        in.sourceParentID,
+		RelPath:               f.RelPath,
+		RelDir:                f.RelDir,
+		TargetPath:            in.targetParentID,
+		TargetDisplayPath:     in.targetDisplayPath,
+		TotalBytes:            f.Size,
+		ConflictPolicy:        in.conflict,
+		DeleteSourceOnSuccess: in.deleteSourceOnSuccess,
+		SourceCleanupDirs:     in.sourceCleanupDirs,
 	})
 	return err
 }
@@ -1056,8 +1063,12 @@ func EnsureTargetDir(
 			}
 		}
 		cur = found
-		cache[curRel] = cur
+		if cache != nil {
+			cache[curRel] = cur
+		}
 	}
-	cache[relDir] = cur
+	if cache != nil {
+		cache[relDir] = cur
+	}
 	return cur, nil
 }

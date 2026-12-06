@@ -1,0 +1,36 @@
+#!/bin/bash
+### 卸载清理完成后：按向导选项决定是否删除应用数据
+### 数据（数据库、secret.key）保存在应用共享文件夹 LitePan/data（用户存储池），
+### 卸载后由平台保留、重装自动恢复；PKGVAR（日志、pid）由平台在卸载时自行清理。
+
+set -u
+
+APP_NAME="${TRIM_APPNAME:-LitePan}"
+VAR_DIR="${TRIM_PKGVAR:-/var/apps/${APP_NAME}/var}"
+
+# 共享目录解析与 install_callback 保持一致。
+# 只信任平台注入的 TRIM_DATA_SHARE_PATHS / share 链接，不硬编码 /volN 物理路径
+# （不同设备的存储卷编号不同，硬编码既不可移植也容易误删其他存储池的数据）。
+SHARE="${TRIM_DATA_SHARE_PATHS:-}"
+case "$SHARE" in
+    [A-Za-z]:/*) ;;
+    *) SHARE="${SHARE%%:*}" ;;
+esac
+if [ -z "$SHARE" ] || [ ! -d "$SHARE" ]; then
+    SHARE=""
+    for cand in "/var/apps/${APP_NAME}/share/${APP_NAME}" "/var/apps/${APP_NAME}/shares/${APP_NAME}"; do
+        if [ -d "$cand" ]; then SHARE="$cand"; break; fi
+    done
+fi
+
+# 向导取值：keep（默认，保留数据）/ purge（清除数据）
+if [ "${wizard_uninstall_mode:-keep}" = "purge" ]; then
+    if [ -n "$SHARE" ] && [ -d "$SHARE" ]; then
+        rm -rf "${SHARE:?}/data"
+    fi
+    # PKGVAR 残留兜底（正常由平台清理，这里确保 purge 语义完整）
+    rm -rf "${VAR_DIR:?}/data" "${VAR_DIR:?}/log" \
+        "$VAR_DIR/app.pid" "$VAR_DIR/supervisor.pid" "$VAR_DIR/.stop_requested" 2>/dev/null
+fi
+
+exit 0

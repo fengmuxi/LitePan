@@ -45,11 +45,17 @@
           </button>
         </div>
         <div class="tree tree-host" ref="srcTreeRef">
+          <div v-if="srcTree && srcTree.length" class="tree-select-bar">
+            <span class="tsb-hint">勾选要传输的文件（默认全部参与）</span>
+            <button type="button" class="tsb-btn" @click="setAllTreeChecked(true)">全选</button>
+            <button type="button" class="tsb-btn" @click="setAllTreeChecked(false)">清空</button>
+            <span class="tsb-stat">已选 <b>{{ checkedFileCount }}</b>/{{ probeFiles.length }} 个文件</span>
+          </div>
           <div v-if="scanSummary && !phaseStatus" class="tree-scan-banner" :class="{ warn: scanSummary.warn }">
             <SvgIcon :name="scanSummary.warn ? 'triangle-exclamation' : 'circle-check'" size="1em" />
             <span>{{ scanSummary.text }}</span>
           </div>
-          <CrossTransferTree v-if="srcTree && srcTree.length" :nodes="srcTree" mode="src" :depth="0" />
+          <CrossTransferTree v-if="srcTree && srcTree.length" :nodes="srcTree" mode="src" selectable expand-controls :depth="0" />
           <div v-else-if="!phaseStatus" class="tree-empty">选择源目录后，扫描/试探会在此显示文件与秒传状态</div>
           <div v-if="phaseStatus && (!srcTree || !srcTree.length)" class="tree-phase-fill">
             <div class="tree-phase-card">
@@ -72,7 +78,7 @@
         </div>
         <div class="tree">
           <div v-if="!dstTree || !dstTree.length" class="tree-empty">秒传完成后显示已转存文件</div>
-          <CrossTransferTree v-else :nodes="dstTree" mode="dst" :depth="0" />
+          <CrossTransferTree v-else :nodes="dstTree" mode="dst" expand-controls :depth="0" />
         </div>
       </div>
       </div>
@@ -588,6 +594,37 @@ function orderFilesByTree(fileList) {
   return orderedPaths.map(p => fileMap[p]).filter(Boolean)
 }
 
+// ── 文件级勾选 ─────────────────────────────
+// 树节点 checked === false 表示排除，其余默认参与传输（与旧行为兼容）。
+function collectCheckedRelPaths(nodes, out = []) {
+  for (const n of nodes || []) {
+    if (n.type === 'dir') { collectCheckedRelPaths(n.children, out); continue }
+    if (n.checked !== false && n.rel_path) out.push(n.rel_path)
+  }
+  return out
+}
+
+function checkedProbeFiles() {
+  const checked = new Set(collectCheckedRelPaths(srcTree.value || []))
+  if (!checked.size) return []
+  return probeFiles.value.filter(f => checked.has(f.rel_path))
+}
+
+function setAllTreeChecked(val) {
+  const walk = (nodes) => {
+    for (const n of nodes || []) {
+      if (n.type === 'dir') walk(n.children)
+      else n.checked = val
+    }
+  }
+  walk(srcTree.value || [])
+}
+
+const checkedFileCount = computed(() => {
+  if (!srcTree.value) return 0
+  return collectCheckedRelPaths(srcTree.value).length
+})
+
 function createFileRunContext(fileList) {
   const nodeMap = {}
   const walk = (nodes) => {
@@ -818,7 +855,13 @@ async function probe() {
     return
   }
 
-  const orderedProbeFiles = orderFilesByTree(probeFiles.value)
+  const orderedProbeFiles = orderFilesByTree(checkedProbeFiles())
+  if (!orderedProbeFiles.length) {
+    notify('warning', '没有勾选任何文件，请先在文件列表勾选要试探的文件')
+    running.value = ''
+    barWidth.value = 0
+    return
+  }
   const { nodeMap, fileMap, orderedPaths, setNodeRun, clearAllRun, scrollToFile } = createFileRunContext(orderedProbeFiles)
   if (orderedPaths.length) {
     setNodeRun(orderedPaths[0], true)
@@ -933,9 +976,9 @@ async function start() {
     return
   }
 
-  const files = orderFilesByTree(probeFiles.value)
+  const files = orderFilesByTree(checkedProbeFiles())
   if (!files.length) {
-    notify('warning', '没有可处理的文件')
+    notify('warning', '没有勾选任何文件，请先在文件列表勾选要传输的文件')
     running.value = ''
     barWidth.value = 0
     return
@@ -1353,7 +1396,7 @@ onUnmounted(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
   line-height: 20px;
-}.combo .c-text.placeholder { color: var(--text-secondary); }.combo .c-caret { color: var(--text-secondary); flex: 0 0 auto; line-height: 1; }.tree { padding: 6px; height: 300px; overflow: auto; }.tree-host { position: relative; }.tree-empty { color: var(--text-secondary); padding: 28px 12px; text-align: center; }.tree-scan-banner {
+}.combo .c-text.placeholder { color: var(--text-secondary); }.combo .c-caret { color: var(--text-secondary); flex: 0 0 auto; line-height: 1; }.tree { padding: 6px; height: 300px; overflow: auto; }.tree-host { position: relative; }.tree-empty { color: var(--text-secondary); padding: 28px 12px; text-align: center; }.tree-select-bar { display: flex; align-items: center; gap: 8px; padding: 4px 8px; margin-bottom: 4px; border-bottom: 1px solid var(--border-color, var(--border)); }.tsb-hint { color: var(--text-secondary, var(--text-muted)); font-size: 12px; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.tsb-btn { padding: 1px 9px; font-size: 12px; border: 1px solid var(--border-color, var(--border)); border-radius: var(--radius-pill, 999px); background: transparent; color: var(--text-main, var(--text)); cursor: pointer; }.tsb-btn:hover { border-color: var(--primary-color, #3978ea); color: var(--primary-color, #3978ea); }.tsb-stat { color: var(--text-secondary, var(--text-muted)); font-size: 12px; white-space: nowrap; }.tsb-stat b { color: var(--primary-color, #3978ea); }.tree-scan-banner {
   display: flex; align-items: flex-start; gap: 8px;
   margin: 4px 6px 8px; padding: 8px 10px; border-radius: var(--radius-md);
   font-size: 12px; line-height: 1.45; color: var(--text-secondary);

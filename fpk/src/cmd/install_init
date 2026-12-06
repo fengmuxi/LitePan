@@ -1,0 +1,28 @@
+#!/bin/bash
+### LitePan 安装前预检：架构、FUSE 设备、fuse 工具链
+### 失败信息写入 TRIM_TEMP_LOGFILE，由应用中心展示给用户
+
+fail() {
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        echo "$1" > "$TRIM_TEMP_LOGFILE"
+    fi
+    exit 1
+}
+
+arch="$(uname -m 2>/dev/null)"
+case "$arch" in
+    x86_64 | amd64) ;;
+    *)
+        fail "此安装包为 x86_64 版本，当前设备架构为 ${arch}，请安装对应的 ARM 版本。"
+        ;;
+esac
+
+if [ ! -e /dev/fuse ]; then
+    fail "未找到 /dev/fuse，当前系统不支持 FUSE 挂载，LitePan 无法在本机运行。"
+fi
+
+if ! command -v fusermount3 >/dev/null 2>&1 && ! command -v fusermount >/dev/null 2>&1; then
+    fail "未找到 fusermount3/fusermount（fuse3 工具链），无法管理 FUSE 挂载，请先在系统中启用 fuse3。"
+fi
+
+exit 0

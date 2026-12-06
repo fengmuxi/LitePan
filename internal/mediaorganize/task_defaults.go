@@ -2,19 +2,24 @@ package mediaorganize
 
 func NormalizeTaskConfig(config map[string]any) map[string]any {
 	defaults := map[string]any{
-		"task_name":              "",
-		"account_id":             "",
-		"target_directory":       "",
-		"target_directory_id":    "",
-		"action_type":            "move",
-		"target_root":            "",
-		"target_root_id":         "",
-		"media_type":             "auto",
-		"rename_marker":          "",
-		"season_folder_template": "Season {season:02d}",
-		"use_tmdb":               true,
-		"overwrite_existing":     false,
-		"recursive":              true,
+		"task_name":                    "",
+		"account_id":                   "",
+		"target_directory":             "",
+		"target_directory_id":          "",
+		"action_type":                  "move",
+		"target_root":                  "",
+		"target_root_id":               "",
+		"target_account_id":            "",
+		"delete_source_after_transfer": false,
+		"keep_original_name":           false,
+		"schedule_enabled":             false,
+		"schedule_interval_minutes":    0,
+		"media_type":                   "auto",
+		"rename_marker":                "",
+		"season_folder_template":       "Season {season:02d}",
+		"use_tmdb":                     true,
+		"overwrite_existing":           false,
+		"recursive":                    true,
 	}
 	if config == nil {
 		return defaults

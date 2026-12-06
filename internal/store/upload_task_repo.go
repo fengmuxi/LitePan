@@ -19,8 +19,9 @@ INSERT INTO upload_tasks(
     source_type, source_account_id, source_account_name, source_driver_type, source_file_id,
     rel_path, rel_dir, target_path, target_display_path, status, phase, progress,
     downloaded_bytes, uploaded_bytes, speed_bps, total_bytes, message, error, result_json,
-    resume_data_json, cleanup_local_mode, cleanup_local_path, queue_order, created_at, updated_at, local_path, conflict_policy
-) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    resume_data_json, cleanup_local_mode, cleanup_local_path, queue_order, created_at, updated_at, local_path, conflict_policy,
+    delete_source_on_success, source_parent_id, source_cleanup_dirs_json
+) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(task_id) DO UPDATE SET
     client_task_id=excluded.client_task_id,
     batch_id=excluded.batch_id,
@@ -55,13 +56,17 @@ ON CONFLICT(task_id) DO UPDATE SET
     created_at=excluded.created_at,
     updated_at=excluded.updated_at,
     local_path=excluded.local_path,
-    conflict_policy=excluded.conflict_policy`,
+    conflict_policy=excluded.conflict_policy,
+    delete_source_on_success=excluded.delete_source_on_success,
+    source_parent_id=excluded.source_parent_id,
+    source_cleanup_dirs_json=excluded.source_cleanup_dirs_json`,
 		rec.TaskID, rec.ClientTaskID, rec.BatchID, rec.BatchName, rec.AccountID, rec.AccountName, rec.DriverType, rec.FileName,
 		rec.SourceType, rec.SourceAccountID, rec.SourceAccountName, rec.SourceDriverType, rec.SourceFileID,
 		rec.RelPath, rec.RelDir, rec.TargetPath, rec.TargetDisplayPath, rec.Status, rec.Phase, rec.Progress,
 		rec.DownloadedBytes, rec.UploadedBytes, rec.SpeedBytesPerSecond, rec.TotalBytes, rec.Message, rec.Error, rec.ResultJSON,
 		rec.ResumeDataJSON, rec.CleanupLocalMode, rec.CleanupLocalPath, rec.QueueOrder,
 		rec.CreatedAt, rec.UpdatedAt, rec.LocalPath, rec.ConflictPolicy,
+		rec.DeleteSourceOnSuccess, rec.SourceParentID, rec.SourceCleanupDirsJSON,
 	)
 	return wrapDB(err)
 }
@@ -77,7 +82,8 @@ SELECT task_id, client_task_id, batch_id, batch_name, account_id, account_name, 
        source_type, source_account_id, source_account_name, source_driver_type, source_file_id,
        rel_path, rel_dir, target_path, target_display_path, status, phase, progress,
        downloaded_bytes, uploaded_bytes, speed_bps, total_bytes, message, error, result_json,
-       resume_data_json, cleanup_local_mode, cleanup_local_path, queue_order, created_at, updated_at, local_path, conflict_policy
+       resume_data_json, cleanup_local_mode, cleanup_local_path, queue_order, created_at, updated_at, local_path, conflict_policy,
+       delete_source_on_success, source_parent_id, source_cleanup_dirs_json
 FROM upload_tasks ORDER BY queue_order ASC, created_at ASC`)
 	if err != nil {
 		return nil, wrapDB(err)
@@ -103,6 +109,7 @@ func scanUploadTask(rows *sql.Rows) (*domain.UploadTaskRecord, error) {
 		&rec.DownloadedBytes, &rec.UploadedBytes, &rec.SpeedBytesPerSecond, &rec.TotalBytes, &rec.Message, &rec.Error, &rec.ResultJSON,
 		&rec.ResumeDataJSON, &rec.CleanupLocalMode, &rec.CleanupLocalPath, &rec.QueueOrder,
 		&rec.CreatedAt, &rec.UpdatedAt, &rec.LocalPath, &rec.ConflictPolicy,
+		&rec.DeleteSourceOnSuccess, &rec.SourceParentID, &rec.SourceCleanupDirsJSON,
 	)
 	if err != nil {
 		return nil, wrapDB(err)

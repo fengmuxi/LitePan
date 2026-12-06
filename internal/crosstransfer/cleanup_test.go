@@ -451,6 +451,66 @@ func TestScanSourcesRejectsDuplicateRootNames(t *testing.T) {
 	}
 }
 
+func TestOrganizeRelayClientIDStable(t *testing.T) {
+	first := OrganizeRelayClientID(1, "file-a", 2, "dst-parent", "a.mkv")
+	again := OrganizeRelayClientID(1, "file-a", 2, "dst-parent", "a.mkv")
+	if first != again {
+		t.Fatalf("同一源/目标的去重键应稳定：%q != %q", first, again)
+	}
+	other := OrganizeRelayClientID(1, "file-a", 2, "dst-parent", "b.mkv")
+	if first == other {
+		t.Fatalf("不同文件名不应共用去重键")
+	}
+}
+
+func TestWaitRelayTasksUntilTerminal(t *testing.T) {
+	oldInterval := organizeRelayPollInterval
+	organizeRelayPollInterval = time.Millisecond
+	t.Cleanup(func() { organizeRelayPollInterval = oldInterval })
+
+	polls := 0
+	statuses := map[string]string{"a": "running", "b": "pending"}
+	getTask := func(_ context.Context, id string) (*upload.Task, bool) {
+		polls++
+		if polls > 1 {
+			statuses["a"] = upload.StatusSuccess
+			statuses["b"] = upload.StatusFailed
+		}
+		return &upload.Task{TaskID: id, Status: statuses[id]}, true
+	}
+	var progress []int
+	err := waitRelayTasks(context.Background(), []string{"a", "b"}, getTask, nil, func(done, total int) {
+		if total != 2 {
+			t.Fatalf("total=%d, want 2", total)
+		}
+		progress = append(progress, done)
+	})
+	if err != nil {
+		t.Fatalf("waitRelayTasks: %v", err)
+	}
+	if polls < 2 {
+		t.Fatalf("polls=%d, want >=2", polls)
+	}
+	if len(progress) == 0 || progress[len(progress)-1] != 2 {
+		t.Fatalf("progress=%v, want last=2", progress)
+	}
+}
+
+func TestWaitRelayTasksHonorsStop(t *testing.T) {
+	oldInterval := organizeRelayPollInterval
+	organizeRelayPollInterval = time.Millisecond
+	t.Cleanup(func() { organizeRelayPollInterval = oldInterval })
+
+	getTask := func(_ context.Context, id string) (*upload.Task, bool) {
+		return &upload.Task{TaskID: id, Status: upload.StatusRunning}, true
+	}
+	wantErr := errors.New("stop requested")
+	err := waitRelayTasks(context.Background(), []string{"a"}, getTask, func() error { return wantErr }, nil)
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("err=%v, want %v", err, wantErr)
+	}
+}
+
 func newCleanupService(t *testing.T, drv driver.Driver) *Service {
 	t.Helper()
 	exec := driverexec.New(cleanupProvider{drv: drv}, nil)

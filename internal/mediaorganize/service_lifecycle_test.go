@@ -105,3 +105,24 @@ func TestDeleteTaskDuringPlanningRemovesTaskAndPlan(t *testing.T) {
 		t.Fatalf("规划结束后仍存在计划文件: %v", err)
 	}
 }
+
+func TestOrganizeRunsAreSerializedGlobally(t *testing.T) {
+	svc := NewService(ServiceOptions{})
+	if !svc.beginRun("task-a", 1) {
+		t.Fatal("第一个任务应能开始")
+	}
+	if svc.beginRun("task-b", 2) {
+		t.Fatal("已有任务运行时，第二个任务不应并发开始")
+	}
+	if !svc.HasAnyRunning() {
+		t.Fatal("应能查询到全局忙碌状态")
+	}
+	svc.finishRun("task-a")
+	if svc.HasAnyRunning() {
+		t.Fatal("最后一个任务结束后应释放全局忙碌状态")
+	}
+	if !svc.beginRun("task-b", 2) {
+		t.Fatal("前一个任务结束后，第二个任务应能开始")
+	}
+	svc.finishRun("task-b")
+}

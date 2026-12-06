@@ -31,6 +31,32 @@ type batchEntry struct {
 	specialLabel  string
 }
 
+// keepOriginalGroupDir 在“仅移动不重命名”时，用真实承载文件的源目录作为作品目录。
+// 若文件直接位于季目录/特殊目录，则上移到它的父目录作为作品目录，季目录仍由
+// resolveTargetParentForMove 按源季目录名保留。这样目标层级与源目录树一致，
+// 不会被 PickTVShowInfo 的识别结果（如年份目录）替换掉。
+func (p *Planner) keepOriginalGroupDir(entry batchEntry) (string, string) {
+	dirID := strings.TrimSpace(entry.sourceDirID)
+	dirName := strings.TrimSpace(entry.sourceDirName)
+	if dirID == "" || dirID == p.parentID {
+		return "", ""
+	}
+	if !rules.IsSeasonDirName(dirName) && !rules.IsSpecialContentDirName(dirName) {
+		return dirID, dirName
+	}
+	for idx, anc := range entry.ancestors {
+		if anc.ID != dirID || idx == 0 {
+			continue
+		}
+		parent := entry.ancestors[idx-1]
+		if strings.TrimSpace(parent.ID) != "" && parent.ID != p.parentID {
+			return parent.ID, strings.TrimSpace(parent.Name)
+		}
+		return dirID, dirName
+	}
+	return dirID, dirName
+}
+
 func (p *Planner) planBatch(entries []batchEntry, label string) error {
 	if len(entries) == 0 {
 		return nil
@@ -187,6 +213,11 @@ func (p *Planner) groupEntries(entries []batchEntry) (map[groupKey][]batchEntry,
 			key = tvGroupKey(showDirID, showDirName, showParsed, fileParsed)
 		} else {
 			key = movieGroupKey(ancestors, fileParsed, forceMovie, nestedMovieID)
+		}
+		if p.keepOriginalName && p.actionType == "move" {
+			if dirID, dirName := p.keepOriginalGroupDir(entry); dirID != "" {
+				key.dirID, key.dirName = dirID, dirName
+			}
 		}
 		groups[key] = append(groups[key], entry)
 	}

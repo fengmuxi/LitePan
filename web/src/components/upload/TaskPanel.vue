@@ -100,6 +100,26 @@
           </div>
         </div>
 
+        <div
+          class="temp-usage-line"
+          title="跨盘下载任务预占的临时空间；任务上传完成后自动释放。上限 0 表示不限制，可在系统设置中调整。"
+        >
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M2.5 4.5h11v7h-11z"></path>
+            <path d="M4.5 7h3v2h-3z"></path>
+          </svg>
+          <span>{{ tempUsageText }}</span>
+          <button
+            class="temp-usage-clean"
+            type="button"
+            :disabled="cleaningTempOrphans"
+            title="扫描并删除没有关联任务的临时文件（正在上传或下载的文件不受影响）"
+            @click="handleCleanupTempOrphans"
+          >
+            {{ cleaningTempOrphans ? "清理中…" : "清理无根文件" }}
+          </button>
+        </div>
+
         <AppStateBlock
           v-if="showLoading"
           :message="loadingText"
@@ -118,7 +138,19 @@
             </template>
           </div>
           <div v-if="visibleRows.length > 0" class="table-head">
-            <div>文件名</div>
+            <div class="head-name-cell">
+              <input
+                :key="`head-${allVisibleSelected}-${selectionIndeterminate}`"
+                type="checkbox"
+                class="row-check"
+                :checked="allVisibleSelected"
+                :indeterminate.prop="selectionIndeterminate"
+                title="全选 / 清空选择"
+                @click.stop
+                @change="onSelectAllChange"
+              />
+              <span>文件名</span>
+            </div>
             <div>{{ taskPanelCategory === "offline" ? "下载器" : "来源" }}</div>
             <div>状态</div>
             <div>{{ tailColumnLabel }}</div>
@@ -135,6 +167,15 @@
             >
               <div class="task-row-main">
                 <div class="file-cell">
+                  <input
+                    :key="`row-${row.id}-${selectedTaskIds.has(row.id)}`"
+                    type="checkbox"
+                    class="row-check"
+                    :checked="selectedTaskIds.has(row.id)"
+                    :title="selectedTaskIds.has(row.id) ? '取消勾选' : '勾选（配合顶部暂停/删除）'"
+                    @click.stop
+                    @change="onRowCheckChange($event, row.id)"
+                  />
                   <span v-if="row.isFolder" class="folder-task-chip"><SvgIcon name="badge-folder" :size="20" /></span>
                   <DriverIcon
                     v-else
@@ -205,9 +246,11 @@ import AppIconButton from "@/components/base/AppIconButton.vue";
 import SvgIcon from "@/components/icons/SvgIcon.vue";
 import UploadProgressInner from "@/components/upload/UploadProgressInner.vue";
 import UploadTaskSettingsPanel from "@/components/upload/UploadTaskSettingsPanel.vue";
+import { uploadApi as uploadHttpClient } from "@/api/upload";
 import { getUploadTaskStableKey } from "@/composables/upload/uploadTaskFormatters";
 import { buildUploadTaskLevel, uploadTaskPathParts, type UploadTaskTreeNode } from "@/composables/upload/uploadTaskTree";
 import { toast } from "@/composables/useToast";
+import { showConfirm } from "@/composables/useConfirm";
 import { formatSize } from "@/utils/format";
 import type { UploadTask } from "@/types/upload";
 import type { useUploadTasks } from "@/composables/useUploadTasks";
@@ -253,6 +296,57 @@ const props = defineProps<{
 
 const api = props.uploadApi;
 const offline = props.offline;
+
+// 临时空间占用：跨盘下载任务预占的临时目录空间 / 系统设置中的空间上限。
+// 面板每次打开拉取一次，并在打开期间每 5 秒刷新（预扣随任务完成即时释放）。
+const tempUsage = ref<{ used_bytes: number; quota_bytes: number; unlimited: boolean } | null>(null);
+let tempUsageTimer: number | undefined;
+const tempUsageText = computed(() => {
+  if (!tempUsage.value) return "临时空间 —";
+  const used = formatSize(tempUsage.value.used_bytes);
+  const quota = tempUsage.value.unlimited ? "不限" : formatSize(tempUsage.value.quota_bytes);
+  return `临时空间 已用 ${used} / 上限 ${quota}`;
+});
+function refreshTempUsage() {
+  void uploadHttpClient
+    .getTempUsage()
+    .then((data) => {
+      tempUsage.value = data;
+    })
+    .catch(() => {
+      tempUsage.value = null;
+    });
+}
+
+// 手动清理无根临时文件：先向后端取预览报告（与真正删除共用同一判定），
+// 用户确认后再执行。正在上传/下载的文件由任务与 registry 双重保护。
+const cleaningTempOrphans = ref(false);
+async function handleCleanupTempOrphans() {
+  if (cleaningTempOrphans.value) return;
+  cleaningTempOrphans.value = true;
+  try {
+    const report = await uploadHttpClient.getTempOrphans();
+    if (!report.count) {
+      toast.info("没有发现无根临时文件");
+      return;
+    }
+    const confirmed = await showConfirm({
+      title: "清理无根临时文件",
+      icon: "warning",
+      message: `发现 ${report.count} 个无根临时文件，共占用 ${formatSize(report.bytes)}。`,
+      hint: "这些文件没有关联的上传或跨盘下载任务，删除后不可恢复。正在进行的任务不受影响。",
+      confirmText: "清理",
+    }).catch(() => null);
+    if (!confirmed) return;
+    const result = await uploadHttpClient.cleanupTempOrphans();
+    toast.success(`已清理 ${result.deleted_count} 个文件，释放 ${formatSize(result.freed_bytes)}`);
+    refreshTempUsage();
+  } catch (error) {
+    toast.error(error instanceof Error ? error.message : "清理无根临时文件失败");
+  } finally {
+    cleaningTempOrphans.value = false;
+  }
+}
 
 const {
   displayUploadTasks,
@@ -441,19 +535,8 @@ function uploadDisplayStatus(task: UploadTask) {
   return String(typeof getUploadTaskDisplayStatus === "function" ? getUploadTaskDisplayStatus(task) : task.status || "");
 }
 
-function uploadResumePending(task: UploadTask) {
-  if (uploadDisplayStatus(task) !== "pending") return false;
-  const phaseLabel = typeof getUploadTaskPhaseLabel === "function" ? getUploadTaskPhaseLabel(task) : "";
-  if (phaseLabel === "等待继续") return true;
-  return String(task.message || "").includes("准备继续");
-}
-
 function relayDisplayStatus(task: UploadTask) {
   return uploadDisplayStatus(task);
-}
-
-function relayResumePending(task: UploadTask) {
-  return uploadResumePending(task);
 }
 
 function relayStatusClass(task: UploadTask) {
@@ -503,6 +586,7 @@ function buildUploadRow(task: UploadTask): PanelRow {
   const message = String(task.message || "").trim();
   const localDispatching = displayStatus === "pending" && isLocalDispatchMessage(message);
   const stageRunning = displayStatus === "running" && isUploadStageMessage(message);
+  const endState = uploadStateOf(task) !== "active";
   return {
     id: getUploadTaskStableKey(task),
     kind: "upload",
@@ -519,8 +603,8 @@ function buildUploadRow(task: UploadTask): PanelRow {
     status: uploadStatusLabel(task),
     statusDetail: uploadStatusDetail(task),
     statusClass: displayStatus,
-    tail: completed ? "" : speed,
-    tailActive: !completed && speed !== "---",
+    tail: endState ? formatTaskEndTime(taskEndAt(task)) : speed,
+    tailActive: !endState && speed !== "---",
     progress,
     progressClass: "uploading",
     showProgress: (displayStatus === "running" && progress > 0 && !stageRunning) || (displayStatus === "pending" && progress > 0 && !localDispatching),
@@ -638,6 +722,7 @@ function buildRelayRow(task: UploadTask): PanelRow {
   const badge = getRelayTaskDriverBadge(task);
   const speed = formatRelaySpeed(task) || "---";
   const status = relayDisplayStatus(task);
+  const endState = relayStateOf(task) !== "active";
   return {
     id: task.task_id,
     kind: "relay",
@@ -647,8 +732,8 @@ function buildRelayRow(task: UploadTask): PanelRow {
     status: relayStatusLabel(task, status),
     statusDetail: relayStatusDetail(task),
     statusClass: relayStatusClass(task),
-    tail: speed,
-    tailActive: speed !== "---",
+    tail: endState ? formatTaskEndTime(taskEndAt(task)) : speed,
+    tailActive: !endState && speed !== "---",
     progress: Number(task.progress || 0),
     progressClass: "downloading",
     showProgress: ["pending", "running", "paused"].includes(status) && Number(task.progress || 0) > 0,
@@ -715,6 +800,7 @@ function buildOfflineRow(task: any): PanelRow {
   const badge = getUploadTaskDriverBadge(task);
   const speedText = offline.speedText(task);
   const detailText = offline.detailText(task);
+  const endState = offlineStateOf(task) !== "active";
   return {
     id: task.task_id,
     kind: "offline",
@@ -725,8 +811,8 @@ function buildOfflineRow(task: any): PanelRow {
     status: offline.statusText(task),
     statusDetail: detailText,
     statusClass: task.status === "success" ? "success" : task.status === "failed" ? "error" : "downloading",
-    tail: speedText,
-    tailActive: speedText !== "-",
+    tail: endState ? formatTaskEndTime(taskEndAt(task)) : speedText,
+    tailActive: !endState && speedText !== "-",
     progress: Number(task.progress || 0),
     progressClass: task.status === "failed" ? "error" : "downloading",
     showProgress: ["pending", "running", "retrying"].includes(task.status),
@@ -839,8 +925,23 @@ watch(relayStateFilter, () => {
 
 const selectedRows = computed(() => visibleRows.value.filter((row) => selectedTaskIds.value.has(row.id)));
 const allVisibleSelected = computed(() => visibleRows.value.length > 0 && visibleRows.value.every((row) => selectedTaskIds.value.has(row.id)));
+const selectionIndeterminate = computed(() => {
+  if (allVisibleSelected.value) return false;
+  return visibleRows.value.some((row) => selectedTaskIds.value.has(row.id));
+});
 const detailRow = computed(() => (selectedRows.value.length === 1 ? selectedRows.value[0] : null));
 const detailBarVisible = computed(() => Boolean(detailRow.value));
+
+// checkbox 原生 checked 为准写回选中集（避免 @click.prevent 回滚
+// 造成"状态已变、勾选框仍显示旧值"）；:key 强制重建保证视觉同步。
+function onRowCheckChange(event: Event, rowId: string) {
+  const checked = (event.target as HTMLInputElement).checked;
+  const next = new Set(selectedTaskIds.value);
+  if (checked) next.add(rowId);
+  else next.delete(rowId);
+  selectedTaskIds.value = next;
+  selectionAnchorId.value = rowId;
+}
 
 function resolveUploadTaskForRow(row: PanelRow): UploadTask | null {
   if (row.kind === "upload") return row.raw as UploadTask;
@@ -1092,14 +1193,26 @@ function statusPulseClass(row: PanelRow) {
   return "";
 }
 
-function toggleSelectAll() {
-  if (allVisibleSelected.value) {
-    selectedTaskIds.value = new Set();
-    selectionAnchorId.value = "";
-    return;
-  }
+function clearVisibleSelection() {
+  selectedTaskIds.value = new Set();
+  selectionAnchorId.value = "";
+}
+
+function selectAllVisible() {
   selectedTaskIds.value = new Set(visibleRows.value.map((row) => row.id));
   selectionAnchorId.value = visibleRows.value[0]?.id || "";
+}
+
+// 顶部按钮：按当前全选状态切换。
+function toggleSelectAll() {
+  if (allVisibleSelected.value) clearVisibleSelection();
+  else selectAllVisible();
+}
+
+// 表头 checkbox：以原生 checked 为准（避免 preventDefault 回滚造成视觉错位）。
+function onSelectAllChange(event: Event) {
+  if ((event.target as HTMLInputElement).checked) selectAllVisible();
+  else clearVisibleSelection();
 }
 
 function canDeleteOfflineTask(task: any) {
@@ -1217,65 +1330,49 @@ function preciseUploadProgress(task: UploadTask) {
   return clampProgress(Number(task.progress || 0));
 }
 
+// ── 统一排序规则 ────────────────────────────────────────────────────────
+// 各分类（进行中/已完成/失败）本身就是状态桶，桶内不再按状态二次分组：
+// · 进行中：按入队顺序 queue_order 正序（缺省 created_at）——先添加的先显示、
+//   先执行；暂停/继续的任务保持原队列位置，与后端调度顺序一致，不会乱序。
+// · 已完成 / 失败：按最后状态变化时间 updated_at 倒序——最近处理的在最前。
+// 排序只依赖稳定字段：终态后 updated_at 不再变化、queue_order 只在入队时分配，
+// 进度广播不会引发列表重排闪动。
 function taskOrder(task: UploadTask) {
-  const rank = uploadStatusRank(task);
-  const order = Number(task.queue_order || 0);
-  const stable = order > 0 ? order : Number(task.created_at || 0);
-  // 排序只用稳定字段（queue_order/created_at）：updated_at 随每次进度广播刷新，
-  // 会让行位置在全列表频繁重排。等待继续的任务取负值保持"最近恢复的先调度"。
-  if (uploadResumePending(task)) {
-    return rank * 1_000_000_000_000 - stable;
+  if (uploadStateOf(task) !== "active") {
+    return -taskEndAt(task);
   }
-  return rank * 1_000_000_000_000 + stable;
+  const order = Number(task.queue_order || 0);
+  return order > 0 ? order : Number(task.created_at || 0);
 }
 
 function relayTaskOrder(task: any) {
-  const rank = relayStatusRank(task);
-  const order = Number(task.queue_order || 0);
-  const stable = order > 0 ? order : Number(task.created_at || 0);
-  // 与 taskOrder 同理：禁用 updated_at，消除跨盘任务进度广播引发的重排闪动。
-  if (relayResumePending(task)) {
-    return rank * 1_000_000_000_000 - stable;
+  if (relayStateOf(task) !== "active") {
+    return -taskEndAt(task);
   }
-  return rank * 1_000_000_000_000 + stable;
+  const order = Number(task.queue_order || 0);
+  return order > 0 ? order : Number(task.created_at || 0);
 }
 
 function offlineTaskOrder(task: any) {
-  const rank = offlineStatusRank(task.status);
-  const created = Number(task.created_at || task.updated_at || 0);
-  return rank * 1_000_000_000_000 + created;
+  if (offlineStateOf(task) !== "active") {
+    return -taskEndAt(task);
+  }
+  return Number(task.created_at || task.updated_at || 0);
 }
 
-function uploadStatusRank(task: UploadTask) {
-  const status = uploadDisplayStatus(task);
-  if (status === "running") return 0;
-  if (uploadResumePending(task)) return 1;
-  if (status === "paused") return 2;
-  if (status === "pending") return 3;
-  if (status === "failed") return 4;
-  if (status === "canceled") return 5;
-  if (status === "success") return 6;
-  if (status === "skipped") return 7;
-  return 9;
+function taskEndAt(task: any): number {
+  return Number(task?.updated_at || task?.created_at || 0);
 }
 
-function relayStatusRank(task: any) {
-  const status = relayDisplayStatus(task);
-  if (status === "running") return 0;
-  if (relayResumePending(task)) return 1;
-  if (status === "paused") return 2;
-  if (status === "pending") return 3;
-  if (status === "failed") return 4;
-  if (status === "canceled") return 5;
-  return 6;
-}
-
-function offlineStatusRank(status: string) {
-  if (status === "running") return 0;
-  if (status === "pending" || status === "retrying") return 1;
-  if (status === "failed") return 2;
-  if (status === "success") return 3;
-  return 9;
+function formatTaskEndTime(seconds: number): string {
+  if (!seconds) return "";
+  const date = new Date(seconds * 1000);
+  if (Number.isNaN(date.getTime())) return "";
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  return `${m}-${d} ${hh}:${mm}`;
 }
 
 onMounted(() => {
@@ -1283,6 +1380,8 @@ onMounted(() => {
   window.addEventListener("resize", onWindowResize);
   document.addEventListener("click", onDocumentClick);
   void refreshUploadTaskServerConcurrency?.();
+  refreshTempUsage();
+  tempUsageTimer = window.setInterval(refreshTempUsage, 5000);
   requestAnimationFrame(updateTaskListViewport);
 });
 
@@ -1293,6 +1392,7 @@ watch(panelExpanded, () => {
 onUnmounted(() => {
   window.removeEventListener("resize", onWindowResize);
   document.removeEventListener("click", onDocumentClick);
+  if (tempUsageTimer !== undefined) window.clearInterval(tempUsageTimer);
 });
 </script>
 

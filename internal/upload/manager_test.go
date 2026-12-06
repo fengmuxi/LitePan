@@ -1705,3 +1705,97 @@ func TestCrossTransferDownloadUsesConcurrentRanges(t *testing.T) {
 		t.Fatalf("task=%+v ok=%v", task, ok)
 	}
 }
+
+func TestSourceCleanupDirsPersistRoundTrip(t *testing.T) {
+	want := []domain.SourceCleanupDir{
+		{ID: "season", ParentID: "show"},
+		{ID: "show", ParentID: "category"},
+	}
+	st := &taskState{Task: Task{
+		TaskID:            "cleanup-dirs",
+		SourceCleanupDirs: want,
+	}}
+	rec := recordFromState(st)
+	if rec.SourceCleanupDirsJSON == "" {
+		t.Fatal("source cleanup dirs should be serialized")
+	}
+	got := stateFromRecord(rec)
+	if len(got.SourceCleanupDirs) != len(want) {
+		t.Fatalf("dirs=%+v, want %+v", got.SourceCleanupDirs, want)
+	}
+	for i := range want {
+		if got.SourceCleanupDirs[i] != want[i] {
+			t.Fatalf("dirs[%d]=%+v, want %+v", i, got.SourceCleanupDirs[i], want[i])
+		}
+	}
+}
+
+func TestDedupeActiveOnlyReusesActiveAndRetiresTerminal(t *testing.T) {
+	const clientID = "media-organize:dedupe-test"
+
+	t.Run("active", func(t *testing.T) {
+		m := NewManager(Options{})
+		defer func() { _ = m.Stop(context.Background()) }()
+
+		active := m.newTaskStateLocked(CreateParams{ClientTaskID: clientID, AccountID: 1, TargetPath: "root"})
+		active.Status = StatusPending
+		if active.runDone != nil {
+			close(active.runDone)
+		}
+		m.addTaskLocked(active)
+
+		tasks, err := m.createBatch(context.Background(), []CreateParams{{
+			ClientTaskID:     clientID,
+			DedupeActiveOnly: true,
+			AccountID:        1,
+			AccountName:      "test",
+			DriverType:       "mock",
+			TargetPath:       "root",
+			FileName:         "a.mkv",
+		}})
+		if err != nil {
+			t.Fatalf("createBatch: %v", err)
+		}
+		if tasks[0].TaskID != active.TaskID {
+			t.Fatalf("active 任务应复用，got=%s want=%s", tasks[0].TaskID, active.TaskID)
+		}
+	})
+
+	t.Run("terminal", func(t *testing.T) {
+		m := NewManager(Options{})
+		defer func() { _ = m.Stop(context.Background()) }()
+
+		terminal := m.newTaskStateLocked(CreateParams{ClientTaskID: clientID, AccountID: 1, TargetPath: "root"})
+		terminal.Status = StatusSuccess
+		if terminal.runDone != nil {
+			close(terminal.runDone)
+		}
+		m.addTaskLocked(terminal)
+
+		tasks, err := m.createBatch(context.Background(), []CreateParams{{
+			ClientTaskID:     clientID,
+			DedupeActiveOnly: true,
+			AccountID:        1,
+			AccountName:      "test",
+			DriverType:       "mock",
+			TargetPath:       "root",
+			FileName:         "a.mkv",
+		}})
+		if err != nil {
+			t.Fatalf("createBatch: %v", err)
+		}
+		if tasks[0].TaskID == terminal.TaskID {
+			t.Fatalf("终态任务不应复用 ClientTaskID")
+		}
+		wantRetired := clientID + ":retired:" + terminal.TaskID
+		if terminal.ClientTaskID != wantRetired {
+			t.Fatalf("retired client id=%q, want %q", terminal.ClientTaskID, wantRetired)
+		}
+		m.mu.Lock()
+		found := m.findByClientTaskIDLocked(clientID)
+		m.mu.Unlock()
+		if found == nil || found.TaskID != tasks[0].TaskID {
+			t.Fatalf("ClientTaskID 应指向新任务，found=%+v", found)
+		}
+	})
+}

@@ -25,6 +25,11 @@ web/*.tsbuildinfo
 dist/*.tar
 dist/*.tar.gz
 
+# fnOS fpk 打包产物与暂存
+/fpk/dist/
+/fpk/build/
+/fpk/src/app/litepan
+
 # 本地修改备份（不入库）
 .bak/
 **/*.bak

@@ -1,0 +1,30 @@
+[
+    {
+        "stepTitle": "卸载选项",
+        "items": [
+            {
+                "type": "radio",
+                "field": "wizard_uninstall_mode",
+                "label": "应用数据（数据库与密钥）",
+                "initValue": "keep",
+                "options": [
+                    {
+                        "label": "保留数据（推荐）：重装后自动恢复",
+                        "value": "keep"
+                    },
+                    {
+                        "label": "删除数据：只清除 LitePan/data，不可恢复",
+                        "value": "purge"
+                    }
+                ],
+                "helpText": "数据库与 secret.key 保存在应用共享目录 LitePan/data（安装时平台创建，即 TRIM_DATA_SHARE_PATHS 指向的目录；也可通过 /var/apps/LitePan/share/LitePan/data 访问），位于用户存储池。选择「保留数据」时卸载不会删除该目录，重装后自动恢复。选择「删除数据」只清除该 data 目录，账号配置、数据库与密钥无法找回；STRM 与挂载目录不会被删除，需自行清理。",
+                "rules": [
+                    {
+                        "required": true,
+                        "message": "请选择数据处理方式"
+                    }
+                ]
+            }
+        ]
+    }
+]

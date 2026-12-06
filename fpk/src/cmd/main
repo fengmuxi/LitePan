@@ -1,0 +1,275 @@
+#!/bin/bash
+### LitePan 生命周期管理（fnOS cmd/main 约定）
+###   start  : 启动守护循环；子进程异常退出自动拉起（Web 端"重启"也依赖此机制）
+###   stop   : 优雅停止（SIGTERM，最多等 30s），并清理残留 FUSE 挂载
+###   status : 退出码 0 = 运行中，3 = 未运行
+
+set -u
+
+APP_NAME="${TRIM_APPNAME:-LitePan}"
+DESK="${TRIM_APPDEST:-/var/apps/${APP_NAME}/target}"
+ETC_DIR="${TRIM_PKGETC:-/var/apps/${APP_NAME}/etc}"
+VAR_DIR="${TRIM_PKGVAR:-/var/apps/${APP_NAME}/var}"
+
+ENV_FILE="$ETC_DIR/litepan.env"
+BIN="$DESK/litepan"
+LOG_DIR="$VAR_DIR/log"
+SUP_LOG="$LOG_DIR/supervisor.log"
+PID_FILE="$VAR_DIR/app.pid"
+SUP_PID_FILE="$VAR_DIR/supervisor.pid"
+STOP_FLAG="$VAR_DIR/.stop_requested"
+
+SUP_WAIT=60   # 启动时等待健康检查的最长秒数
+STOP_WAIT=30  # 停止时等待主进程退出的最长秒数（应用自身关闭预算 25s）
+
+log() {
+    mkdir -p "$LOG_DIR" 2>/dev/null
+    echo "$(date '+%F %T') - $*" >> "$SUP_LOG" 2>/dev/null
+}
+
+note() {
+    log "$1"
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        echo "$1" > "$TRIM_TEMP_LOGFILE"
+    fi
+}
+
+load_env() {
+    if [ -f "$ENV_FILE" ]; then
+        # 关键：source 进来的变量默认不会传给 exec 的子进程。
+        # 必须临时开启 allexport，否则 LITEPAN_DATA_DIR / STRM_DIR / MOUNT_ROOT
+        # 全部丢失，程序退回 ./data（即 $DESK/data），卸载重装就会丢数据。
+        set -a
+        # shellcheck disable=SC1090
+        . "$ENV_FILE"
+        set +a
+    fi
+}
+
+# 端口优先级：向导值 wizard_port > 配置文件 LITEPAN_LISTEN > manifest service_port > 5211
+resolve_port() {
+    load_env
+    local p="${wizard_port:-}"
+    case "$p" in
+        '' | *[!0-9]*) p="" ;;
+    esac
+    if [ -z "$p" ] && [ -n "${LITEPAN_LISTEN:-}" ]; then
+        p="${LITEPAN_LISTEN##*:}"
+        case "$p" in
+            '' | *[!0-9]*) p="" ;;
+        esac
+    fi
+    if [ -z "$p" ]; then
+        p="${TRIM_SERVICE_PORT:-5211}"
+    fi
+    PORT="$p"
+}
+
+healthy() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsS -m 2 "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1 && return 0
+    else
+        (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") 2>/dev/null && return 0
+    fi
+    return 1
+}
+
+# 端口是否有进程在监听（不区分是否本应用）
+port_listening() {
+    (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") 2>/dev/null && return 0
+    return 1
+}
+
+proc_alive() {
+    local pid="${1:-}"
+    [ -n "$pid" ] || return 1
+    kill -0 "$pid" 2>/dev/null
+}
+
+read_pid() {
+    if [ -f "$1" ]; then
+        head -n 1 "$1" 2>/dev/null | tr -d '[:space:]'
+    fi
+}
+
+status_quiet() {
+    local pid
+    pid="$(read_pid "$SUP_PID_FILE")"
+    if proc_alive "$pid"; then
+        return 0
+    fi
+    [ -n "$pid" ] && rm -f "$SUP_PID_FILE"
+
+    pid="$(read_pid "$PID_FILE")"
+    if proc_alive "$pid"; then
+        return 0
+    fi
+    [ -n "$pid" ] && rm -f "$PID_FILE"
+    return 1
+}
+
+cleanup_fuse() {
+    load_env
+    local root="${LITEPAN_MOUNT_ROOT:-}"
+    [ -n "$root" ] && [ -d "$root" ] || return 0
+
+    local dir
+    for dir in "$root"/*; do
+        [ -d "$dir" ] || continue
+        local mounted=1
+        if command -v mountpoint >/dev/null 2>&1; then
+            mountpoint -q "$dir" && mounted=0
+        else
+            grep -q " ${dir} " /proc/mounts 2>/dev/null && mounted=0
+        fi
+        [ "$mounted" -eq 0 ] || continue
+        log "清理残留挂载点: $dir"
+        fusermount3 -uz "$dir" 2>/dev/null \
+            || fusermount -uz "$dir" 2>/dev/null \
+            || umount -l "$dir" 2>/dev/null
+    done
+}
+
+start_process() {
+    resolve_port
+    if status_quiet; then
+        log "已在运行，跳过启动"
+        return 0
+    fi
+
+    if [ ! -f "$BIN" ]; then
+        note "LitePan 程序文件缺失（${BIN}），请重新安装应用。"
+        return 1
+    fi
+    [ -x "$BIN" ] || chmod +x "$BIN" 2>/dev/null
+
+    # 端口已被其他程序占用时直接报错，避免无谓等待与重启循环
+    if port_listening; then
+        note "端口 ${PORT} 已被其他程序占用，请在「应用设置 → 运行设置」中更换端口。"
+        return 1
+    fi
+
+    rm -f "$STOP_FLAG"
+    mkdir -p "$LOG_DIR" 2>/dev/null
+
+    # 守护循环：主进程退出后，若无停止标记则自动重启；连续快速失败时退避
+    (
+        fail_count=0
+        while :; do
+            [ -f "$STOP_FLAG" ] && break
+            load_env
+            log "生效路径 DATA_DIR=${LITEPAN_DATA_DIR:-默认./data} STRM_DIR=${LITEPAN_STRM_DIR:-默认./strm} MOUNT_ROOT=${LITEPAN_MOUNT_ROOT:-默认/app/mounts}"
+            started_at=$(date +%s)
+            (
+                cd "$DESK" || exit 1
+                export LITEPAN_LISTEN=":${PORT}"
+                exec "$BIN"
+            ) >>"$LOG_DIR/stdout.log" 2>&1 &
+            child=$!
+            echo "$child" >"$PID_FILE"
+            log "主进程已启动 pid=${child} port=${PORT}"
+
+            wait "$child"
+            code=$?
+            rm -f "$PID_FILE"
+            lived=$(($(date +%s) - started_at))
+            log "主进程退出 code=${code}，存活 ${lived}s"
+
+            if [ -f "$STOP_FLAG" ]; then
+                log "收到停止标记，守护进程退出"
+                break
+            fi
+
+            if [ "$lived" -lt 10 ]; then
+                fail_count=$((fail_count + 1))
+            else
+                fail_count=0
+            fi
+            delay=2
+            if [ "$fail_count" -ge 6 ]; then
+                delay=30
+            elif [ "$fail_count" -ge 3 ]; then
+                delay=10
+            fi
+            log "${delay} 秒后自动重启（连续快速失败 ${fail_count} 次）"
+            sleep "$delay"
+        done
+    ) >>"$SUP_LOG" 2>&1 &
+    sup=$!
+    echo "$sup" >"$SUP_PID_FILE"
+    log "守护进程 pid=${sup}"
+
+    local i=0
+    while [ "$i" -lt "$SUP_WAIT" ]; do
+        if healthy; then
+            log "启动成功（${i}s）"
+            return 0
+        fi
+        if ! proc_alive "$sup"; then
+            note "LitePan 启动失败，请查看日志：${SUP_LOG}"
+            return 1
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+
+    note "LitePan 启动超时（${SUP_WAIT}s 内未就绪），请查看日志：${SUP_LOG}"
+    return 1
+}
+
+stop_process() {
+    touch "$STOP_FLAG" 2>/dev/null
+
+    local cpid spid
+    cpid="$(read_pid "$PID_FILE")"
+    spid="$(read_pid "$SUP_PID_FILE")"
+
+    if proc_alive "$cpid"; then
+        log "向主进程 ${cpid} 发送 TERM"
+        kill -TERM "$cpid" 2>/dev/null
+        local i=0
+        while proc_alive "$cpid" && [ "$i" -lt "$STOP_WAIT" ]; do
+            sleep 1
+            i=$((i + 1))
+        done
+        if proc_alive "$cpid"; then
+            log "主进程 ${STOP_WAIT}s 内未退出，发送 KILL"
+            kill -KILL "$cpid" 2>/dev/null
+            sleep 1
+        fi
+    fi
+
+    if proc_alive "$spid"; then
+        kill -TERM "$spid" 2>/dev/null
+        sleep 1
+        proc_alive "$spid" && kill -KILL "$spid" 2>/dev/null
+    fi
+
+    # 兜底：清理未被 pid 文件记录的残留进程
+    pkill -f "${DESK}/litepan" 2>/dev/null
+
+    rm -f "$PID_FILE" "$SUP_PID_FILE"
+    cleanup_fuse
+    log "已停止"
+    return 0
+}
+
+case "${1:-}" in
+    start)
+        start_process
+        exit $?
+        ;;
+    stop)
+        stop_process
+        exit 0
+        ;;
+    status)
+        if status_quiet; then
+            exit 0
+        fi
+        exit 3
+        ;;
+    *)
+        exit 1
+        ;;
+esac

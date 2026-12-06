@@ -24,6 +24,14 @@ func (m *Manager) updateProgress(taskID string, uploaded, total int64, message s
 		m.mu.Unlock()
 		return
 	}
+	// 进度回报只允许描述"正在上传/即将开始上传"的任务：pending 需保留推进到
+	// running 的语义（否则跨盘任务下载完卡在 pending），paused/终态的迟到
+	// 回调不得复活成 running（与 updateDownloadProgress 同一约束）。
+	if st.Status != StatusPending && st.Status != StatusRunning {
+		m.mu.Unlock()
+		return
+	}
+	st.Status = StatusRunning
 	prevSpeed := st.SpeedBytesPerSecond
 	speedSample := st.speed.Sample(uploaded, now, speedsmoother.PhaseKey(message))
 	st.SpeedBytesPerSecond = speedSample.Display

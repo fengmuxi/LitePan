@@ -22,9 +22,46 @@ export interface BatchControlUploadResult {
   missing_task_ids: string[];
 }
 
+export interface UploadTempUsage {
+  used_bytes: number;
+  quota_bytes: number;
+  unlimited: boolean;
+}
+
+export interface TempOrphanFile {
+  name: string;
+  size_bytes: number;
+  modified_at: string;
+}
+
+export interface TempOrphanReport {
+  files: TempOrphanFile[];
+  count: number;
+  bytes: number;
+}
+
+export interface TempOrphanCleanupResult {
+  deleted_count: number;
+  freed_bytes: number;
+}
+
 export const uploadApi = {
   getRuntime() {
     return fetch("/api/files/upload/runtime").then((r) => parseJSON<UploadRuntimeConfig>(r));
+  },
+
+  getTempUsage() {
+    return fetch("/api/files/upload/temp-usage").then((r) => parseJSON<UploadTempUsage>(r));
+  },
+
+  getTempOrphans() {
+    return fetch("/api/files/upload/temp-orphans").then((r) => parseJSON<TempOrphanReport>(r));
+  },
+
+  cleanupTempOrphans() {
+    return fetch("/api/files/upload/temp-orphans/cleanup", { method: "POST" }).then((r) =>
+      parseJSON<TempOrphanCleanupResult>(r),
+    );
   },
 
   updateRuntime(concurrency: number) {

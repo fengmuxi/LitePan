@@ -13,9 +13,28 @@ import (
 )
 
 const (
-	transferRefreshes = 8
-	transferRetries   = 5
+	// transferRefreshBase 是小文件与未知大小时的换链额度。
+	transferRefreshBase = 8
+	// transferRefreshPerGB 按源文件大小追加额度，约合每 GiB 10 分钟的下载窗口。
+	transferRefreshPerGB = 2
+	// transferRefreshMax 是硬上限，防止异常文件无限换链。
+	transferRefreshMax = 64
+	transferRetries    = 5
 )
+
+// transferRefreshBudget 按源文件大小给出临时直链的换链额度。
+// 115 等驱动的临时直链只有几分钟有效期，12 GB 这类大文件按固定额度会在中途耗尽；
+// 额度随大小线性增长并设上限，小文件仍沿用原有基础值。
+func transferRefreshBudget(size int64) int {
+	if size <= 0 {
+		return transferRefreshBase
+	}
+	budget := transferRefreshBase + int(size/(1<<30))*transferRefreshPerGB
+	if budget > transferRefreshMax {
+		return transferRefreshMax
+	}
+	return budget
+}
 
 func transferSettings(link domain.DownloadInfo) (int64, int) {
 	chunk, workers := link.TransferChunkSize, link.TransferConcurrency

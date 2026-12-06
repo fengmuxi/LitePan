@@ -1,0 +1,104 @@
+#!/bin/bash
+### 升级后：迁移数据目录到共享文件夹（如仍在旧位置），然后启动服务
+### 背景：平台只保证 PKGVAR 升级时保留，卸载后可能整体清除；
+### 数据（数据库、secret.key）自本版本起固定保存在共享文件夹 LitePan/data。
+### 升级不重跑安装向导，迁移与 env 更新在此完成，且不覆盖用户其余配置。
+
+set -u
+
+APP_NAME="${TRIM_APPNAME:-LitePan}"
+VAR_DIR="${TRIM_PKGVAR:-/var/apps/${APP_NAME}/var}"
+ETC_DIR="${TRIM_PKGETC:-/var/apps/${APP_NAME}/etc}"
+ENV_FILE="$ETC_DIR/litepan.env"
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+
+# 先停服务：迁移期间不能有进程写 SQLite（升级钩子可能单独被调）
+if [ -x "$DIR/main" ]; then
+    "$DIR/main" stop
+fi
+
+# 共享目录解析与 install_callback 保持一致
+SHARE="${TRIM_DATA_SHARE_PATHS:-}"
+case "$SHARE" in
+    [A-Za-z]:/*) ;;
+    *) SHARE="${SHARE%%:*}" ;;
+esac
+if [ -n "$SHARE" ] && [ ! -d "$SHARE" ]; then
+    mkdir -p "$SHARE" 2>/dev/null || true
+fi
+if [ -z "$SHARE" ] || [ ! -d "$SHARE" ]; then
+    SHARE="/var/apps/${APP_NAME}/share/${APP_NAME}"
+fi
+[ -d "$SHARE" ] || SHARE="$VAR_DIR"
+
+DATA_DIR="$SHARE/data"
+
+dir_has_entries() {
+    [ -n "$(ls -A "$1" 2>/dev/null)" ]
+}
+
+# 迁移判定：migrated=1 表示共享目录数据可用，env 才改指新位置；
+# 失败时保持旧路径运行，不让数据两头落空。
+migrated=0
+if [ "$DATA_DIR" = "$VAR_DIR/data" ]; then
+    migrated=1  # 无共享目录可用（退化场景），维持旧行为
+elif [ -f "$DATA_DIR/litepan.db" ]; then
+    # 此前已迁移完成：清掉旧位置残留，直接用新位置
+    rm -rf "${VAR_DIR:?}/data" 2>/dev/null
+    migrated=1
+elif [ -d "$VAR_DIR/data" ] && dir_has_entries "$VAR_DIR/data"; then
+    # 旧位置有数据且共享目录还没有 LitePan 数据：整体迁移
+    mkdir -p "$DATA_DIR" 2>/dev/null
+    if cp -a "$VAR_DIR/data/." "$DATA_DIR/" 2>/dev/null; then
+        rm -rf "${VAR_DIR:?}/data" 2>/dev/null
+        migrated=1
+    else
+        # 迁移失败：清掉半截数据，保持旧路径运行，下次升级可重试
+        rm -rf "${DATA_DIR:?}" 2>/dev/null
+    fi
+else
+    # 旧位置没有数据（全新安装/已被平台清空）：直接启用新位置
+    mkdir -p "$DATA_DIR" 2>/dev/null
+    migrated=1
+fi
+
+if [ -f "$ENV_FILE" ] && [ "$migrated" -eq 1 ]; then
+    # 只改数据目录一行，其余（端口、日志级别、strm 目录）保持用户现状。
+    # 纯 bash 行级重写，不依赖 sed/grep。
+    tmp="$ENV_FILE.tmp"
+    : > "$tmp"
+    updated=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            LITEPAN_DATA_DIR=*)
+                printf 'LITEPAN_DATA_DIR="%s"\n' "$DATA_DIR" >> "$tmp"
+                updated=1
+                ;;
+            LITEPAN_MOUNT_ROOT=*) : ;; # 已有值保持不变
+            *) printf '%s\n' "$line" >> "$tmp" ;;
+        esac
+    done < "$ENV_FILE"
+    [ "$updated" -eq 1 ] || printf 'LITEPAN_DATA_DIR="%s"\n' "$DATA_DIR" >> "$tmp"
+    mv "$tmp" "$ENV_FILE"
+    chmod 600 "$ENV_FILE" 2>/dev/null
+elif [ ! -f "$ENV_FILE" ]; then
+    # env 缺失（异常场景兜底）：按新布局重建，避免应用回退到相对路径
+    mkdir -p "$DATA_DIR" "$VAR_DIR/log" "$ETC_DIR" "$SHARE/strm" "$SHARE/mounts" 2>/dev/null
+    PORT="${TRIM_SERVICE_PORT:-5211}"
+    cat > "$ENV_FILE" <<EOF
+# 由 fpk 升级脚本生成
+LITEPAN_DATA_DIR="$DATA_DIR"
+LITEPAN_STRM_DIR="$SHARE/strm"
+LITEPAN_MOUNT_ROOT="$SHARE/mounts"
+LITEPAN_LISTEN=":$PORT"
+LITEPAN_LOG_LEVEL="info"
+EOF
+    chmod 600 "$ENV_FILE" 2>/dev/null
+fi
+
+if [ -x "$DIR/main" ]; then
+    "$DIR/main" start
+fi
+
+exit 0

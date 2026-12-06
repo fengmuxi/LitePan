@@ -102,6 +102,10 @@ func (h *Handler) prepareOfflineTorrent(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, err)
 		return
 	}
+	// 与浏览器上传同理：种子文件在解析完成前只由 registry 保护，
+	// 避免手动清理孤儿临时文件时误删正在处理的上传。
+	untrackTemp := h.uploads.TempRegistry().Track(tempPath)
+	defer untrackTemp()
 	defer os.Remove(tempPath)
 	if total > maxOfflineTorrentSize {
 		writeErr(w, domain.Errorf(domain.CodeValidation, "BT 种子文件不能超过 16 MiB"))

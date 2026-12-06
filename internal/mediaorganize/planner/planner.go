@@ -55,8 +55,10 @@ type Planner struct {
 	recursive         bool
 	parentID          string
 	targetRootID      string
+	targetAccountID   int64
 	useTMDB           bool
 	overwriteExisting bool
+	keepOriginalName  bool
 	tmdbLang          string
 	tmdbInterval      time.Duration
 	tmdbAvailable     bool
@@ -144,6 +146,8 @@ func (p *Planner) loadSettings() {
 	if p.actionType == "" {
 		p.actionType = "move"
 	}
+	// 仅移动模式支持不重命名；原地重命名模式的职责就是标准化命名。
+	p.keepOriginalName = p.cfg.KeepOriginalName && p.actionType == "move"
 	p.marker = ""
 	if p.actionType == "rename" {
 		p.marker = strings.TrimSpace(p.cfg.RenameMarker)
@@ -158,8 +162,13 @@ func (p *Planner) loadSettings() {
 	}
 	p.parentID = strings.TrimSpace(p.cfg.TargetDirectoryID)
 	p.targetRootID = strings.TrimSpace(p.cfg.TargetRootID)
+	p.targetAccountID = p.cfg.TargetAccountID
 	if p.actionType != "move" {
 		p.targetRootID = ""
+		p.targetAccountID = 0
+	}
+	if p.targetAccountID == p.accountID {
+		p.targetAccountID = 0
 	}
 	p.useTMDB = p.cfg.UseTMDB
 	p.overwriteExisting = p.cfg.OverwriteExisting || rules.SettingBool(p.settings["mo_overwrite_existing"], false)
@@ -210,6 +219,11 @@ func (p *Planner) Build() (*moplan.Plan, error) {
 	if err := p.checkStop(); err != nil {
 		return nil, err
 	}
+	if p.targetAccountID > 0 {
+		if err := p.validateCrossAccountTarget(); err != nil {
+			return nil, err
+		}
+	}
 	if p.parentID == "" {
 		return p.finalize(), nil
 	}
@@ -224,6 +238,21 @@ func (p *Planner) Build() (*moplan.Plan, error) {
 	p.detectTargetNameConflicts()
 	p.planEmptyDirCleanup()
 	return p.finalize(), nil
+}
+
+// validateCrossAccountTarget 跨盘整理前置校验：目标根必须指定且能在目标账号上访问。
+func (p *Planner) validateCrossAccountTarget() error {
+	if p.targetRootID == "" {
+		return domain.Errorf(domain.CodeValidation, "跨盘整理必须选择目标网盘上的目标根目录")
+	}
+	if err := p.checkStop(); err != nil {
+		return err
+	}
+	if _, err := p.files.List(p.ctx, p.targetAccountID, p.targetRootID, true); err != nil {
+		return domain.Errorf(domain.CodeValidation, "目标账号上无法访问目标目录（ID %s），请重新选择：%v", p.targetRootID, err)
+	}
+	p.log(fmt.Sprintf("[计划] 跨盘整理：目标账号 %d，目标根 %s", p.targetAccountID, p.targetRootID))
+	return nil
 }
 
 func (p *Planner) validateTMDB() error {
@@ -287,13 +316,14 @@ func (p *Planner) finalize() *moplan.Plan {
 		p.log(fmt.Sprintf("[计划] 已扫描 %d 个目录，未发现可整理的媒体文件（请确认目标目录选对了、且里面确实有视频文件）", p.scannedDirs))
 	}
 	return &moplan.Plan{
-		TaskID:         p.taskID,
-		CreatedAt:      time.Now().Format("2006-01-02 15:04:05"),
-		TargetRootID:   p.targetRootID,
-		TargetParentID: p.parentID,
-		Actions:        append([]moplan.PlanAction(nil), p.actions...),
-		Skipped:        append([]map[string]any(nil), p.skippedItems...),
-		Diagnostics:    p.diagnostics,
+		TaskID:          p.taskID,
+		CreatedAt:       time.Now().Format("2006-01-02 15:04:05"),
+		TargetRootID:    p.targetRootID,
+		TargetParentID:  p.parentID,
+		TargetAccountID: p.targetAccountID,
+		Actions:         append([]moplan.PlanAction(nil), p.actions...),
+		Skipped:         append([]map[string]any(nil), p.skippedItems...),
+		Diagnostics:     p.diagnostics,
 	}
 }
 

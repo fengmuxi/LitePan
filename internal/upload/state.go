@@ -33,13 +33,35 @@ func (m *Manager) patch(taskID string, fn func(*taskState)) {
 	m.broadcast(taskID)
 }
 
+// allowWorkerFail 判断 worker 的失败收尾是否允许覆盖当前状态。
+// 仅 pending/running 可被标记失败；已暂停（暂停请求已先行置位，需保留
+// 断点续传语义）或已进入终态（用户删除/重试接管）时忽略——否则暂停请求
+// 与真实网络错误并发时，任务会被误覆盖成失败，表现为"暂停后进入失败队列"。
+func allowWorkerFail(st *taskState) bool {
+	return st.Status == StatusPending || st.Status == StatusRunning
+}
+
+// allowWorkerCancel 判断 worker 的取消收尾是否允许覆盖当前状态。
+// 仅 running 可标记为取消；状态已被用户操作接管（暂停 → paused、
+// 暂停后继续 → pending）或已是终态时忽略。
+func allowWorkerCancel(st *taskState) bool {
+	return st.Status == StatusRunning
+}
+
 func (m *Manager) failTask(taskID, errMsg string) {
 	m.patch(taskID, func(st *taskState) {
+		if !allowWorkerFail(st) {
+			return
+		}
 		st.Status = StatusFailed
 		st.SpeedBytesPerSecond = 0
 		st.Message = "上传失败"
 		st.Error = translateError(errMsg)
 	})
+	// 失败进入终态：释放临时空间预扣，否则配额会被永久占用，
+	// 后续下载任务在 runCond.Wait() 里永远等不到准入条件。
+	// 临时文件本身保留（用户可 Resume 重试，届时重新预扣）。
+	m.releaseTaskTempBytesIfTerminal(taskID)
 }
 
 func (m *Manager) snapshot(st *taskState) *Task {

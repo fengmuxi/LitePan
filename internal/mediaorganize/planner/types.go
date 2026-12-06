@@ -41,8 +41,14 @@ type Progress struct {
 }
 
 type TaskConfig struct {
-	TargetDirectoryID    string
-	TargetRootID         string
+	TargetDirectoryID string
+	TargetRootID      string
+	// TargetAccountID 跨盘整理的目标账号；0 表示与源账号相同（同盘整理）。
+	TargetAccountID int64
+	// DeleteSourceAfterTransfer 跨盘传输成功后是否删除源文件（move 语义）。
+	DeleteSourceTransfer bool
+	// KeepOriginalName 移动模式下不重命名：源文件与源目录名都保持原样。
+	KeepOriginalName     bool
 	ActionType           string
 	MediaType            string
 	RenameMarker         string

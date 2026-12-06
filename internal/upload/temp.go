@@ -31,6 +31,9 @@ func NewTempRegistry() *TempRegistry {
 }
 
 func (r *TempRegistry) Track(path string) func() {
+	if r == nil {
+		return func() {}
+	}
 	path = filepath.Clean(path)
 	if path == "" {
 		return func() {}
@@ -58,36 +61,64 @@ func (r *TempRegistry) Snapshot() map[string]struct{} {
 	return out
 }
 
-func CleanupTempDir(dir string, active map[string]struct{}, maxAge time.Duration) (int, error) {
+// TempOrphanFile 描述一个没有任务或上传请求引用的临时文件。
+type TempOrphanFile struct {
+	Name       string    `json:"name"`
+	Size       int64     `json:"size_bytes"`
+	ModifiedAt time.Time `json:"modified_at"`
+}
+
+// TempOrphanReport 是手动清理前的预览报告。
+type TempOrphanReport struct {
+	Files []TempOrphanFile `json:"files"`
+	Count int              `json:"count"`
+	Bytes int64            `json:"bytes"`
+}
+
+// scanOrphanFiles 扫描目录中不属于 active 的普通文件；maxAge>0 时只返回超过该年龄的文件。
+// active 传入的是绝对路径集合（由 activeTempPaths 生成，含任务与在途上传引用的路径）。
+func scanOrphanFiles(dir string, active map[string]struct{}, maxAge time.Duration) ([]TempOrphanFile, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return 0, err
+		return nil, err
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	now := time.Now()
-	deleted := 0
+	orphans := make([]TempOrphanFile, 0)
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
 		}
 		path := filepath.Clean(filepath.Join(dir, e.Name()))
-		if active != nil {
-			if _, ok := active[path]; ok {
-				continue
-			}
+		if _, ok := active[path]; ok {
+			continue
 		}
-		if maxAge > 0 {
-			info, err := e.Info()
-			if err != nil {
-				continue
-			}
-			if now.Sub(info.ModTime()) < maxAge {
-				continue
-			}
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
 		}
-		if err := os.Remove(path); err == nil {
+		if maxAge > 0 && now.Sub(info.ModTime()) < maxAge {
+			continue
+		}
+		orphans = append(orphans, TempOrphanFile{
+			Name:       e.Name(),
+			Size:       info.Size(),
+			ModifiedAt: info.ModTime(),
+		})
+	}
+	return orphans, nil
+}
+
+func CleanupTempDir(dir string, active map[string]struct{}, maxAge time.Duration) (int, error) {
+	orphans, err := scanOrphanFiles(dir, active, maxAge)
+	if err != nil {
+		return 0, err
+	}
+	deleted := 0
+	for _, orphan := range orphans {
+		if err := os.Remove(filepath.Clean(filepath.Join(dir, orphan.Name))); err == nil {
 			deleted++
 		}
 	}
@@ -119,6 +150,39 @@ func (m *Manager) activeTempPaths() map[string]struct{} {
 func (m *Manager) CleanupOrphanTempFiles(maxAge time.Duration) (int, error) {
 	active := m.activeTempPaths()
 	return CleanupTempDir(m.TempDir(), active, maxAge)
+}
+
+// ScanOrphanTempFiles 手动清理前的预览：返回所有无任务引用的临时文件及大小。
+// 与清理共用同一个 active 集合与扫描函数，保证"看到的"就是"会被删的"。
+func (m *Manager) ScanOrphanTempFiles() (TempOrphanReport, error) {
+	orphans, err := scanOrphanFiles(m.TempDir(), m.activeTempPaths(), 0)
+	if err != nil {
+		return TempOrphanReport{Files: []TempOrphanFile{}}, err
+	}
+	report := TempOrphanReport{Files: orphans, Count: len(orphans)}
+	for _, f := range orphans {
+		report.Bytes += f.Size
+	}
+	return report, nil
+}
+
+// CleanupOrphanTempFilesNow 立即清理全部无根临时文件（跳过 24 小时年龄门槛）。
+// 重新计算 active 集合，避免预览之后新起的上传任务被误删。
+func (m *Manager) CleanupOrphanTempFilesNow() (deleted int, freed int64, err error) {
+	orphans, err := scanOrphanFiles(m.TempDir(), m.activeTempPaths(), 0)
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, f := range orphans {
+		if err := os.Remove(filepath.Clean(filepath.Join(m.TempDir(), f.Name))); err == nil {
+			deleted++
+			freed += f.Size
+		}
+	}
+	if deleted > 0 && m.log != nil {
+		m.log.Info("手动清理无根临时文件完成", "deleted", deleted, "freed_bytes", freed)
+	}
+	return deleted, freed, nil
 }
 
 func (m *Manager) TempRegistry() *TempRegistry {

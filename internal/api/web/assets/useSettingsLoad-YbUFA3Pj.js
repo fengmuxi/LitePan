@@ -1,0 +1,1 @@
+import{st as e}from"./vue-vendor-DYxQlZLw.js";import{L as t,w as n}from"./index-BySJcuBW.js";function r(r=!0){let i=e(r),a=e(!1);async function o(e,r=`加载设置失败`,o){let s=o?.silent===!0;s||(i.value=!0);try{let t=await e();return a.value=!0,t}catch(e){t.error(n(e,r));return}finally{s||(i.value=!1)}}return{loading:i,loaded:a,runLoad:o}}export{r as t};

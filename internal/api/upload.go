@@ -82,6 +82,10 @@ func (h *Handler) createUploadTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, domain.Errorf(domain.CodeValidation, "上传文件大小非法"))
 		return
 	}
+	// 落盘到任务创建之间存在窗口：手动清理孤儿文件时若文件尚未绑定到任务，
+	// 必须让 registry 保护它（任务创建后由 m.tasks 接管，请求返回即解除跟踪）。
+	untrackTemp := h.uploads.TempRegistry().Track(tempPath)
+	defer untrackTemp()
 
 	displayName := strings.TrimSpace(r.FormValue("display_name"))
 	fileName := header.Filename

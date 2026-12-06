@@ -22,6 +22,42 @@ func CfgAccountID(cfg map[string]any) int64 {
 	return id
 }
 
+// CfgTargetAccountID 返回跨盘整理的目标账号配置；0 或缺省表示与源账号相同。
+func CfgTargetAccountID(cfg map[string]any) int64 {
+	raw := strings.TrimSpace(stringFromAny(cfg["target_account_id"]))
+	if raw == "" {
+		return 0
+	}
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		return 0
+	}
+	return id
+}
+
+// CfgBool 读取布尔配置，兼容 bool / 数字 / 字符串写法。
+func CfgBool(cfg map[string]any, key string) bool {
+	return rules.SettingBool(cfg[key], false)
+}
+
+// CfgScheduleEnabled 返回任务是否启用定时自动执行；缺省为手动模式。
+func CfgScheduleEnabled(cfg map[string]any) bool {
+	return CfgBool(cfg, "schedule_enabled")
+}
+
+// CfgScheduleIntervalMinutes 返回定时执行的间隔分钟数；<=0 视为未配置。
+func CfgScheduleIntervalMinutes(cfg map[string]any) int {
+	raw := strings.TrimSpace(stringFromAny(cfg["schedule_interval_minutes"]))
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
 func PlannerSettingsFromAPI(settings map[string]any) map[string]any {
 	out := make(map[string]any, len(moSettingFieldToKey)+4)
 	for apiField, moKey := range moSettingFieldToKey {

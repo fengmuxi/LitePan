@@ -34,7 +34,7 @@ func (p *Planner) ensureDirAction(parentRef, folderName string) string {
 	return "ref:" + action.ID
 }
 
-func (p *Planner) resolveTargetParentForMove(workDirRef string, isTV bool, season *int, seasonDirCache map[int]string) (string, []string) {
+func (p *Planner) resolveTargetParentForMove(workDirRef string, isTV bool, season *int, sourceDirName string, seasonDirCache map[string]string) (string, []string) {
 	deps := make([]string, 0, 2)
 	if strings.HasPrefix(workDirRef, "ref:") {
 		deps = append(deps, workDirRef[4:])
@@ -45,13 +45,21 @@ func (p *Planner) resolveTargetParentForMove(workDirRef string, isTV bool, seaso
 	if season == nil {
 		return workDirRef, deps
 	}
-	if cached, ok := seasonDirCache[*season]; ok {
+	cacheKey := fmt.Sprintf("%d", *season)
+	if p.keepOriginalName && strings.TrimSpace(sourceDirName) != "" {
+		cacheKey += "\x00" + strings.TrimSpace(sourceDirName)
+	}
+	if cached, ok := seasonDirCache[cacheKey]; ok {
 		if strings.HasPrefix(cached, "ref:") {
 			deps = append(deps, cached[4:])
 		}
 		return cached, deps
 	}
 	seasonFolder := rules.BuildSeasonFolderName(season, p.seasonFolderTpl)
+	if p.keepOriginalName && strings.TrimSpace(sourceDirName) != "" &&
+		(rules.IsSeasonDirName(sourceDirName) || rules.IsSpecialContentDirName(sourceDirName)) {
+		seasonFolder = strings.TrimSpace(sourceDirName)
+	}
 	seasonRef := p.ensureDirAction(workDirRef, seasonFolder)
 	for i := range p.actions {
 		a := &p.actions[i]
@@ -64,7 +72,7 @@ func (p *Planner) resolveTargetParentForMove(workDirRef string, isTV bool, seaso
 			break
 		}
 	}
-	seasonDirCache[*season] = seasonRef
+	seasonDirCache[cacheKey] = seasonRef
 	if strings.HasPrefix(seasonRef, "ref:") {
 		deps = append(deps, seasonRef[4:])
 	}

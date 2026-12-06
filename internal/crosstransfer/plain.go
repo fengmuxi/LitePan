@@ -23,7 +23,9 @@ type EnqueuePlainInput struct {
 	TargetParentID    string
 	TargetDisplayPath string
 	Sources           []ScanRoot
-	Conflict          string
+	// Files 非空时按该清单入队（文件级勾选），跳过目录枚举；为空时按 Sources 整树枚举。
+	Files    []TransferFile
+	Conflict string
 }
 
 // EnqueuePlainResult 入队汇总，失败原因只给简要说明，明细到任务面板查看。
@@ -69,14 +71,40 @@ func (s *Service) enqueuePlain(ctx context.Context, in EnqueuePlainInput, emit f
 		return nil, domain.Errorf(domain.CodeInternal, "上传服务未就绪")
 	}
 
-	scan, err := s.enumeratePlainSourcesProgress(ctx, in.SourceAccountID, roots, func(directories, files int) error {
-		if emit == nil {
-			return nil
+	var scan *plainScan
+	if len(in.Files) > 0 {
+		// 文件级清单：前端已按勾选收集，跳过目录枚举直接入队。
+		files := make([]plainScanFile, 0, len(in.Files))
+		for _, f := range in.Files {
+			if strings.TrimSpace(f.SourceFileID) == "" {
+				continue
+			}
+			name := strings.TrimSpace(f.Name)
+			if name == "" {
+				name = f.RelPath
+			}
+			files = append(files, plainScanFile{
+				id:      f.SourceFileID,
+				name:    name,
+				size:    f.Size,
+				relDir:  f.RelDir,
+				relPath: f.RelPath,
+			})
 		}
-		return emit(StreamEvent{"event": "progress", "stage": "scan", "directories": directories, "files": files})
-	})
-	if err != nil {
-		return nil, err
+		if len(files) == 0 {
+			return nil, domain.Errorf(domain.CodeValidation, "文件清单为空，无法入队")
+		}
+		scan = &plainScan{files: files}
+	} else {
+		scan, err = s.enumeratePlainSourcesProgress(ctx, in.SourceAccountID, roots, func(directories, files int) error {
+			if emit == nil {
+				return nil
+			}
+			return emit(StreamEvent{"event": "progress", "stage": "scan", "directories": directories, "files": files})
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	batchID := uuid.NewString()
@@ -197,7 +225,12 @@ func (s *Service) targetNameExists(
 				names[item.Name] = struct{}{}
 			}
 		}
+		// cache 为 nil 时跳过写入：nameCache 是可选的性能优化，单文件
+	// TransferOne 路径不会传它。此前 nil map 赋值会 panic（plain.go:228），
+	// 导致整理任务在 conflict=skip 时崩溃并卡在 running。
+	if cache != nil {
 		cache[folderID] = names
+	}
 	}
 	_, exists := names[name]
 	return exists, nil

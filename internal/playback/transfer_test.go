@@ -38,6 +38,27 @@ func TestTransferSettingsInheritDownloadSettings(t *testing.T) {
 	}
 }
 
+func TestTransferRefreshBudgetScalesWithFileSize(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int64
+		want int
+	}{
+		{"未知大小", 0, transferRefreshBase},
+		{"小文件沿用基础额度", 6, transferRefreshBase},
+		{"1 GiB", 1 << 30, transferRefreshBase + transferRefreshPerGB},
+		{"12 GiB 大文件", 12 << 30, transferRefreshBase + 12*transferRefreshPerGB},
+		{"超大文件触顶", 1 << 40, transferRefreshMax},
+		{"负数按未知处理", -1, transferRefreshBase},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := transferRefreshBudget(tc.size); got != tc.want {
+				t.Fatalf("size=%d: got %d, want %d", tc.size, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestOriginalFullCopyResumesOnlyMatchingPartialResponse(t *testing.T) {
 	for _, tc := range []struct {
 		name, etag, resumedETag, contentRange string
@@ -192,7 +213,7 @@ type transferProvider struct{ drv *transferRefreshDriver }
 
 func (p transferProvider) Get(context.Context, int64) (driver.Driver, error) { return p.drv, nil }
 
-func TestTransferRefreshCoalescesSameURLAndHasFixedLimit(t *testing.T) {
+func TestTransferRefreshCoalescesSameURLAndHasBudgetLimit(t *testing.T) {
 	for _, alwaysReject := range []bool{false, true} {
 		t.Run(fmt.Sprint(alwaysReject), func(t *testing.T) {
 			var stale atomic.Int32
@@ -220,8 +241,9 @@ func TestTransferRefreshCoalescesSameURLAndHasFixedLimit(t *testing.T) {
 			svc := NewService(driverexec.New(transferProvider{drv}, nil), nil)
 			prefix, err := svc.DownloadOriginal(context.Background(), transferTestFile(t), 1, "file", transferTestResult(server, 6, 3), 0, 5, nil)
 			if alwaysReject {
-				if err == nil || drv.calls.Load() != transferRefreshes {
-					t.Fatalf("应固定最多 %d 次换链：calls=%d err=%v", transferRefreshes, drv.calls.Load(), err)
+				want := transferRefreshBudget(6)
+				if err == nil || drv.calls.Load() != int32(want) {
+					t.Fatalf("应最多换链 %d 次：calls=%d err=%v", want, drv.calls.Load(), err)
 				}
 			} else if err != nil || prefix != 6 || drv.calls.Load() != 1 {
 				t.Fatalf("同 URL 重签并发未合并：prefix=%d calls=%d err=%v", prefix, drv.calls.Load(), err)

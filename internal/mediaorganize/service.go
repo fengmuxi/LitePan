@@ -20,6 +20,7 @@ import (
 	"litepan/internal/mediaorganize/rules"
 	"litepan/internal/mediaorganize/tmdb"
 	"litepan/internal/settings"
+	"litepan/pkg/safego"
 )
 
 const logLimit = 800
@@ -46,10 +47,19 @@ type Service struct {
 	taskLogs        map[string][]LogEntry
 	taskProgress    map[string]map[string]any
 	running         map[string]struct{}
+	runningCount    int
 	stopRequests    map[string]struct{}
 	runningAccounts map[string]int64
 	// pendingDelete 记录运行期间被请求删除的任务。
 	pendingDelete map[string]struct{}
+
+	// 定时调度（见 schedule.go）：手动模式不受影响，仅处理 schedule_enabled 任务。
+	schedulerStarted  bool
+	schedulerStopOnce sync.Once
+	schedulerStop     chan struct{}
+	appCtx            context.Context
+	startupGate       <-chan struct{}
+	startedAt         time.Time
 }
 
 type ServiceOptions struct {
@@ -152,6 +162,22 @@ func (s *Service) validateTaskForSave(task *domain.MediaOrganizeTask) error {
 	if err != nil || accountID <= 0 {
 		return domain.Errorf(domain.CodeValidation, "请选择网盘账号")
 	}
+	// 跨盘配置仅在「移动到新目录 + 目标账号与源账号不同」时有意义；
+	// 原地重命名永远同盘，目标账号与源账号相同即同盘整理，均清理冗余配置。
+	actionType := strings.ToLower(strings.TrimSpace(stringFromAny(cfg["action_type"])))
+	if actionType == "" {
+		actionType = "move"
+	}
+	target := CfgTargetAccountID(cfg)
+	if actionType != "move" || (target > 0 && target == accountID) {
+		if _, hasTarget := cfg["target_account_id"]; hasTarget {
+			delete(cfg, "target_account_id")
+			delete(cfg, "delete_source_after_transfer")
+			if merged, mergeErr := json.Marshal(cfg); mergeErr == nil {
+				task.Config = merged
+			}
+		}
+	}
 	return validateTaskActionConfig(cfg)
 }
 
@@ -235,6 +261,9 @@ func (s *Service) PlanTask(ctx context.Context, taskID string) (map[string]any, 
 	task, err := s.requireTask(ctx, taskID)
 	if err != nil {
 		return nil, err
+	}
+	if s.HasAnyRunning() {
+		return nil, domain.Errorf(domain.CodeValidation, "已有整理任务正在执行，请等待完成")
 	}
 	if !s.beginRun(taskID, 0) {
 		return nil, domain.Errorf(domain.CodeValidation, "任务正在执行中")
@@ -354,6 +383,9 @@ func (s *Service) prepareRun(ctx context.Context, taskID string) (*domain.MediaO
 	task, err := s.requireTask(ctx, taskID)
 	if err != nil {
 		return nil, nil, 0, err
+	}
+	if s.HasAnyRunning() {
+		return nil, nil, 0, domain.Errorf(domain.CodeValidation, "已有整理任务正在执行，请等待完成")
 	}
 	if s.IsRunning(taskID) {
 		return nil, nil, 0, domain.Errorf(domain.CodeValidation, "任务正在执行中")
@@ -538,6 +570,14 @@ func (s *Service) IsRunning(taskID string) bool {
 	return ok
 }
 
+// HasAnyRunning 判断是否已有整理任务在执行（含生成计划与 relay 等待）。
+// 目录整理是长事务、强副作用操作，全局串行避免多个任务处理同一批文件。
+func (s *Service) HasAnyRunning() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.runningCount > 0
+}
+
 func (s *Service) GetRunningAccountIDs() []int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -649,6 +689,29 @@ func (s *Service) applyPlanRunner(ctx context.Context, taskID string, plan *Plan
 	task.Status = domain.MediaOrganizeStatusRunning
 	_ = s.repo.Update(ctx, task)
 
+	// 兜底收尾：executor 调用链（planner → 跨盘驱动）任何一处 panic 都会被
+	// 上层 safego.Guard 拦截，但那会跳过下面所有正常收尾代码，导致任务永久
+	// 停在 running（面板显示"执行中"、定时器因此拒绝再触发）。
+	// defer 保证无论如何都把任务恢复为 idle、记录失败结果与完成时间。
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		s.discardStop(taskID)
+		if s.finalizePendingDelete(taskID) {
+			return
+		}
+		summary := summarizePlan(plan, true)
+		summaryBytes, _ := json.Marshal(summary)
+		task.Status = domain.MediaOrganizeStatusIdle
+		task.LastRunAt = time.Now()
+		task.LastRunResult = summaryBytes
+		_ = s.repo.Update(context.Background(), task)
+		_ = s.deletePlanFile(taskID)
+		s.appendLog(taskID, "[MediaOrganize] 执行异常终止，任务已恢复，可查看系统日志排查")
+	}()
+
 	err := s.executor.Apply(ctx, plan, taskID, accountID, cfg, settingsDict, ExecutorHooks{
 		Log:       func(msg string) { s.appendLog(taskID, msg) },
 		CheckStop: func() error { return s.checkStop(taskID) },
@@ -663,6 +726,7 @@ func (s *Service) applyPlanRunner(ctx context.Context, taskID string, plan *Plan
 	s.discardStop(taskID)
 	// 运行期间被请求删除：不写统计与完成日志，直接清掉任务数据。
 	if s.finalizePendingDelete(taskID) {
+		completed = true
 		return
 	}
 	summary := summarizePlan(plan, aborted)
@@ -679,6 +743,7 @@ func (s *Service) applyPlanRunner(ctx context.Context, taskID string, plan *Plan
 		"account_id", accountID,
 		"result", formatSummaryZh(summary),
 	)
+	completed = true
 }
 
 func (s *Service) startRunner(taskID string, accountID int64, fn func(context.Context)) {
@@ -688,7 +753,12 @@ func (s *Service) startRunner(taskID string, accountID int64, fn func(context.Co
 
 	go func() {
 		defer s.finishRun(taskID)
-		fn(context.Background())
+		// 整理执行的调用链很长（planner → executor → 跨盘驱动），任何一处
+		// panic 都不能把整个服务带崩：兜住并记系统日志，任务由 finishRun
+		// 正常收尾，面板日志也保留崩溃前的部分。
+		safego.Guard(s.log, "mediaorganize.runner."+taskID, func() {
+			fn(context.Background())
+		})
 	}()
 }
 
@@ -698,7 +768,11 @@ func (s *Service) beginRun(taskID string, accountID int64) bool {
 	if _, ok := s.running[taskID]; ok {
 		return false
 	}
+	if s.runningCount > 0 {
+		return false
+	}
 	s.running[taskID] = struct{}{}
+	s.runningCount++
 	if accountID > 0 {
 		s.runningAccounts[taskID] = accountID
 	}
@@ -707,7 +781,12 @@ func (s *Service) beginRun(taskID string, accountID int64) bool {
 
 func (s *Service) finishRun(taskID string) {
 	s.mu.Lock()
-	delete(s.running, taskID)
+	if _, ok := s.running[taskID]; ok {
+		delete(s.running, taskID)
+		if s.runningCount > 0 {
+			s.runningCount--
+		}
+	}
 	delete(s.runningAccounts, taskID)
 	s.mu.Unlock()
 	// 提前退出时仍要兑现运行期间的删除请求。
@@ -862,7 +941,7 @@ func summarizePlan(plan *Plan, aborted bool) map[string]any {
 	}
 	// 规划冲突同时保留动作和诊断记录，统计以动作结果为准。
 	seen := make(map[string]bool)
-	total, renamed, moved, failed := 0, 0, 0, 0
+	total, renamed, moved, failed, relayed := 0, 0, 0, 0, 0
 	skipped, normalSkipped, pending := 0, 0, 0
 	for _, action := range plan.Actions {
 		if action.Kind != ActionKindRelocate {
@@ -879,6 +958,8 @@ func summarizePlan(plan *Plan, aborted bool) map[string]any {
 			} else {
 				moved++
 			}
+		case "relay_queued":
+			relayed++
 		case "skipped":
 			skipped++
 			if isNormalSkip(action.Error, action.Reason) {
@@ -914,6 +995,7 @@ func summarizePlan(plan *Plan, aborted bool) map[string]any {
 		"abnormal_skipped": skipped - normalSkipped,
 		"failed":           failed,
 		"pending":          pending,
+		"relay_queued":     relayed,
 		"stopped":          aborted,
 	}
 }
@@ -931,6 +1013,9 @@ func formatSummaryZh(summary map[string]any) string {
 		n("total"), n("renamed")+n("moved"), n("renamed"), n("moved"),
 		n("skipped"), n("normal_skipped"), n("abnormal_skipped"), n("failed"), n("pending"),
 	)
+	if relayed := n("relay_queued"); relayed > 0 {
+		line += fmt.Sprintf("，已排队跨盘传输 %d（后台任务完成后请到传输中心查看）", relayed)
+	}
 	if stopped, _ := summary["stopped"].(bool); stopped {
 		line += "（已中止）"
 	}

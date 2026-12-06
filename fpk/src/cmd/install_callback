@@ -1,0 +1,175 @@
+#!/bin/bash
+### LitePan 安装完成后：生成运行配置、准备目录（可重复执行）
+### 数据目录位于应用共享文件夹 LitePan/data（用户存储池）：平台只保证
+### PKGVAR 在升级时保留，卸载后可能整体清除，因此数据库与密钥必须放共享目录。
+### 旧版本数据仍在 $TRIM_PKGVAR/data 时，安装阶段自动迁移。
+
+set -u
+
+APP_NAME="${TRIM_APPNAME:-LitePan}"
+DESK="${TRIM_APPDEST:-/var/apps/${APP_NAME}/target}"
+ETC_DIR="${TRIM_PKGETC:-/var/apps/${APP_NAME}/etc}"
+VAR_DIR="${TRIM_PKGVAR:-/var/apps/${APP_NAME}/var}"
+
+fail() {
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        echo "$1" > "$TRIM_TEMP_LOGFILE"
+    fi
+    exit 1
+}
+
+# fnOS 合规：应用以 root 运行会绕过 Windows ACL，目录参数必须自行限制在
+# 应用共享目录（data-share）或用户已授权给本应用的目录（系统设置 > 应用）内。
+canon_path() {
+    local p="$1"
+    if command -v readlink >/dev/null 2>&1; then
+        readlink -m -- "$p" 2>/dev/null && return 0
+    fi
+    while :; do
+        case "$p" in */) p="${p%/}" ;; *) break ;; esac
+    done
+    printf '%s\n' "$p"
+}
+
+path_within() {
+    local child="$1" root="$2"
+    [ -n "$root" ] || return 1
+    [ "$child" = "$root" ] && return 0
+    case "$child" in "$root"/*) return 0 ;; *) return 1 ;; esac
+}
+
+validate_strm_dir() {
+    local dir="$1" child root
+    [ -n "$dir" ] || return 1
+    case "$dir" in /*) ;; *) return 1 ;; esac
+    case "$dir" in
+        / | */@appdata | */@appdata/* | */@appconf | */@appconf/* | */@appcenter | */@appcenter/* | */@apptemp | */@apptemp/* | */@apphome | */@apphome/*)
+            return 1
+            ;;
+    esac
+    child="$(canon_path "$dir")" || return 1
+    [ -n "$child" ] || return 1
+    while IFS= read -r root; do
+        [ -n "$root" ] || continue
+        case "$root" in [A-Za-z]:/*) continue ;; esac
+        root="$(canon_path "$root")" || continue
+        path_within "$child" "$root" && return 0
+    done <<EOF
+$(printf '%s\n' "${TRIM_DATA_SHARE_PATHS:-}" "${TRIM_DATA_ACCESSIBLE_PATHS:-}" | tr ':' '\n')
+EOF
+    return 1
+}
+
+# 旧版本 load_env 未 export，程序把 ./data 写在应用安装目录 $DESK/data。
+# 安装时迁到共享目录，避免卸载重装丢失数据库与 secret.key。
+MIGRATE_ERR=""
+migrate_legacy() {
+    local old_data="$1" new_data="$2" old_strm="$3" new_strm="$4"
+    if [ "$new_data" != "$old_data" ] && [ -f "$old_data/litepan.db" ]; then
+        if [ -f "$new_data/litepan.db" ]; then
+            rm -rf "${old_data:?}"
+        elif [ -z "$(ls -A "$new_data" 2>/dev/null)" ]; then
+            mkdir -p "$new_data" || { MIGRATE_ERR="创建 ${new_data} 失败"; return 1; }
+            if cp -a "$old_data/." "$new_data/"; then
+                rm -rf "${old_data:?}"
+            else
+                rm -rf "${new_data:?}"
+                MIGRATE_ERR="从 ${old_data} 迁移数据失败"; return 1
+            fi
+        fi
+    fi
+    if [ "$new_strm" != "$old_strm" ] && [ -d "$old_strm" ] \
+        && [ -n "$(ls -A "$old_strm" 2>/dev/null)" ] \
+        && [ -z "$(ls -A "$new_strm" 2>/dev/null)" ]; then
+        mkdir -p "$new_strm" || { MIGRATE_ERR="创建 ${new_strm} 失败"; return 1; }
+        cp -a "$old_strm/." "$new_strm/" || { MIGRATE_ERR="从 ${old_strm} 迁移 STRM 失败"; return 1; }
+        rm -rf "${old_strm:?}"
+    fi
+    return 0
+}
+
+# 端口：与 manifest service_port 及桌面入口保持一致（固定 5211）
+PORT="${TRIM_SERVICE_PORT:-5211}"
+case "$PORT" in
+    '' | *[!0-9]*) PORT=5211 ;;
+esac
+
+LOG_LEVEL="${wizard_log_level:-info}"
+case "$LOG_LEVEL" in
+    info | debug | warn | error) ;;
+    *) LOG_LEVEL=info ;;
+esac
+
+# 共享目录：取 TRIM_DATA_SHARE_PATHS 第一项，退化到 /var/apps/<app>/share/<app>
+# 冒号切分仅针对 fnOS 多路径格式；Windows 盘符路径（本地调试）不含切分语义
+SHARE="${TRIM_DATA_SHARE_PATHS:-}"
+case "$SHARE" in
+    [A-Za-z]:/*) ;;
+    *) SHARE="${SHARE%%:*}" ;;
+esac
+# 平台声明的共享路径可能尚未创建（父目录在用户存储池，理应可建），
+# 主动补建；创建失败或未声明时才走 /var/apps 与 PKGVAR 退化链
+if [ -n "$SHARE" ] && [ ! -d "$SHARE" ]; then
+    mkdir -p "$SHARE" 2>/dev/null || true
+fi
+if [ -z "$SHARE" ] || [ ! -d "$SHARE" ]; then
+    SHARE=""
+    # 官方资源页写 share/，框架目录树写 shares/，两种拼写都出现过，都试一遍。
+    for cand in "/var/apps/${APP_NAME}/share/${APP_NAME}" "/var/apps/${APP_NAME}/shares/${APP_NAME}"; do
+        if [ -d "$cand" ]; then SHARE="$cand"; break; fi
+    done
+fi
+if [ ! -d "$SHARE" ]; then
+    SHARE="$VAR_DIR"
+fi
+
+STRM_DIR="${wizard_strm_dir:-}"
+if [ -n "$STRM_DIR" ] && ! validate_strm_dir "$STRM_DIR"; then
+    fail "STRM 输出目录必须位于 LitePan 共享目录或已在「系统设置 → 应用」中授权给 LitePan 的文件夹内，且不能是 @appdata 等系统应用目录。当前值：${STRM_DIR}"
+fi
+if [ -z "$STRM_DIR" ]; then
+    STRM_DIR="$SHARE/strm"
+fi
+MOUNT_ROOT="$SHARE/mounts"
+DATA_DIR="$SHARE/data"
+
+# 数据目录策略：以共享目录为准；PKGVAR/data 仅旧版本使用，安装时自动迁移。
+# 迁移在安装阶段执行（服务未启动），以 litepan.db 为精确判据，幂等不覆盖。
+if [ "$DATA_DIR" != "$VAR_DIR/data" ]; then
+    if [ -f "$DATA_DIR/litepan.db" ]; then
+        # 此前已迁移完成：清掉旧位置残留，避免两份数据造成困惑
+        rm -rf "${VAR_DIR:?}/data" 2>/dev/null
+    elif [ -d "$VAR_DIR/data" ] \
+        && [ -n "$(ls -A "$VAR_DIR/data" 2>/dev/null)" ] \
+        && { [ ! -d "$DATA_DIR" ] || [ -z "$(ls -A "$DATA_DIR" 2>/dev/null)" ]; }; then
+        mkdir -p "$DATA_DIR" || fail "创建 LitePan 数据目录失败：${DATA_DIR}"
+        if cp -a "$VAR_DIR/data/." "$DATA_DIR/"; then
+            rm -rf "${VAR_DIR:?}/data" 2>/dev/null
+        else
+            # 清掉半截数据，下次安装可重试
+            rm -rf "${DATA_DIR:?}" 2>/dev/null
+            fail "迁移旧数据失败：无法从 ${VAR_DIR}/data 复制到 ${DATA_DIR}，请检查存储空间后重试安装。"
+        fi
+    fi
+fi
+
+migrate_legacy "$DESK/data" "$DATA_DIR" "$DESK/strm" "$STRM_DIR" || fail "$MIGRATE_ERR"
+
+mkdir -p "$DATA_DIR" "$VAR_DIR/log" "$ETC_DIR" "$STRM_DIR" "$MOUNT_ROOT" \
+    || fail "创建 LitePan 数据目录失败，请检查存储空间是否可用。"
+
+# Windows 上打包时文件权限会被归一化，这里补上可执行位
+[ -f "$DESK/litepan" ] && chmod +x "$DESK/litepan" 2>/dev/null
+
+ENV_FILE="$ETC_DIR/litepan.env"
+cat > "$ENV_FILE" <<EOF
+# 由 fpk 安装脚本生成；手工修改后请执行「应用设置 → 运行设置」或重启应用
+LITEPAN_DATA_DIR="$DATA_DIR"
+LITEPAN_STRM_DIR="$STRM_DIR"
+LITEPAN_MOUNT_ROOT="$MOUNT_ROOT"
+LITEPAN_LISTEN=":$PORT"
+LITEPAN_LOG_LEVEL="$LOG_LEVEL"
+EOF
+chmod 600 "$ENV_FILE" 2>/dev/null
+
+exit 0

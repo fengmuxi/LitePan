@@ -6,6 +6,15 @@ export interface MediaOrganizeTaskConfig {
   action_type?: string;
   target_root?: string;
   target_root_id?: string;
+  // 跨盘整理：目标账号（0/缺省 = 与源账号同盘）。
+  target_account_id?: string | number;
+  // 跨盘整理：传输成功后删除源文件（move 语义）。
+  delete_source_after_transfer?: boolean;
+  // 移动模式：不重命名，源文件与源目录名都保持不变。
+  keep_original_name?: boolean;
+  // 定时执行：启用后按间隔自动运行；缺省为手动模式。
+  schedule_enabled?: boolean;
+  schedule_interval_minutes?: number;
   media_type?: string;
   rename_marker?: string;
   use_tmdb?: boolean;
@@ -22,6 +31,8 @@ export interface MediaOrganizeTask {
   status: string;
   last_run_at?: string;
   last_run_result?: MediaOrganizeRunResult;
+  // 定时任务的下一次执行时间（未启用定时为空）。
+  next_run_at?: string;
   created_at?: string;
   updated_at?: string;
   is_running?: boolean;
@@ -36,6 +47,8 @@ export interface MediaOrganizeRunResult {
   abnormal_skipped?: number;
   failed?: number;
   pending?: number;
+  // 已排队跨盘普传的数量（后台传输，成功后按任务配置删源）。
+  relay_queued?: number;
   stopped?: boolean;
 }
 
@@ -120,6 +133,14 @@ export type MediaOrganizeTaskInput = {
   action_type: string;
   target_root?: string;
   target_root_id?: string;
+  // 跨盘整理：目标账号；0 = 同盘。
+  target_account_id?: number;
+  delete_source_after_transfer?: boolean;
+  // 移动模式：不重命名，源文件与源目录名都保持不变。
+  keep_original_name?: boolean;
+  // 定时执行（手动模式不启用）。
+  schedule_enabled?: boolean;
+  schedule_interval_minutes?: number;
   media_type: string;
   rename_marker?: string;
   use_tmdb: boolean;
@@ -169,11 +190,12 @@ export function stopMediaOrganizeTask(id: string) {
 }
 
 export function fetchMediaOrganizeLogs(id: string) {
+  // 每秒轮询的日志接口带时间戳，避免代理/浏览器复用第一次的空响应。
   return http.get<{
     logs: MediaOrganizeLogEntry[];
     status: string;
     last_run_result?: MediaOrganizeRunResult;
-  }>(`/admin/media-organize/tasks/${id}/logs`);
+  }>(`/admin/media-organize/tasks/${id}/logs?_t=${Date.now()}`);
 }
 
 export function fetchMediaOrganizeProgress(id: string) {

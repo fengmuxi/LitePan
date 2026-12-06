@@ -37,11 +37,30 @@ export function confirmUploadConflict(fileName: string): Promise<ConfirmDialogRe
   );
 }
 
-export function confirmUploadTaskDelete(
+// 二次确认闸门：勾选「同时删除文件/文件夹」意味着永久删除网盘数据。
+// 批量清理任务记录时很容易顺手勾上，这里单独再确认一次，把「清记录」和「删数据」分开。
+async function confirmDeleteUploadedFiles(mode: "file" | "folder", count: number): Promise<boolean> {
+  const checkboxLabel = mode === "folder" ? "同时删除网盘中的文件夹" : "同时删除文件";
+  const target = mode === "folder"
+    ? `${count} 个已上传的文件夹及其全部内容`
+    : `${count} 个已上传的网盘文件`;
+  const r = await nullOnCancel(
+    showConfirm({
+      title: mode === "folder" ? "确认删除网盘文件夹" : "确认删除网盘文件",
+      icon: "error",
+      message: `已勾选「${checkboxLabel}」：删除任务记录的同时，将从网盘中永久删除${target}。`,
+      hint: "此操作不可恢复，重要备份或唯一副本删除后可能无法找回；只想清理任务记录请取消并去掉勾选。",
+      confirmText: "仍然删除",
+    }),
+  );
+  return r?.action === "confirm";
+}
+
+export async function confirmUploadTaskDelete(
   taskName: string,
   allowDeleteUploadedFile: boolean,
 ): Promise<ConfirmDialogResult | null> {
-  return nullOnCancel(
+  const r = await nullOnCancel(
     showConfirm({
       title: "删除任务",
       message: `确定要删除任务「${taskName}」吗？`,
@@ -51,15 +70,18 @@ export function confirmUploadTaskDelete(
       checkboxLabel: allowDeleteUploadedFile ? "同时删除文件" : undefined,
     }),
   );
+  if (!r) return null;
+  if (allowDeleteUploadedFile && r.checked && !(await confirmDeleteUploadedFiles("file", 1))) return null;
+  return r;
 }
 
-export function confirmBatchUploadTaskDelete(
+export async function confirmBatchUploadTaskDelete(
   taskCount: number,
   successCount: number,
   folderTaskCount = 0,
 ): Promise<ConfirmDialogResult | null> {
   const deletingFolders = folderTaskCount > 0;
-  return nullOnCancel(
+  const r = await nullOnCancel(
     showConfirm({
       title: deletingFolders ? "删除文件夹任务" : "批量删除任务",
       message: deletingFolders
@@ -72,4 +94,11 @@ export function confirmBatchUploadTaskDelete(
         : undefined,
     }),
   );
+  if (!r) return null;
+  if (r.checked && (successCount > 0 || deletingFolders)) {
+    const mode = deletingFolders ? "folder" : "file";
+    const count = deletingFolders ? folderTaskCount : successCount;
+    if (!(await confirmDeleteUploadedFiles(mode, count))) return null;
+  }
+  return r;
 }

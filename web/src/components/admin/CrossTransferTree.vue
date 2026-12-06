@@ -1,4 +1,8 @@
 <template>
+  <div v-if="expandControls && depth === 0" class="tree-expand-bar">
+    <button type="button" @click="setAllExpanded(nodes, true)">全部展开</button>
+    <button type="button" @click="setAllExpanded(nodes, false)">全部折叠</button>
+  </div>
   <template v-for="node in nodes" :key="node.id + '_' + node.name">
     <div
       v-if="node.type === 'dir'"
@@ -6,6 +10,17 @@
       :style="{ paddingLeft: (6 + depth * 16) + 'px' }"
       @click="toggle(node)"
     >
+      <input
+        v-if="selectable"
+        :key="`d-${node.id}-${dirAllChecked(node)}-${dirIndeterminate(node)}`"
+        type="checkbox"
+        class="tnode-check"
+        :checked="dirAllChecked(node)"
+        :indeterminate.prop="dirIndeterminate(node)"
+        title="全选 / 取消该目录"
+        @click.stop
+        @change="onDirCheck(node, $event)"
+      />
       <span class="caret" :class="{ open: node.open }"><SvgIcon name="chevron-right" size="1em" /></span>
       <span class="t-ic dir"><SvgIcon name="folder" size="1em" /></span>
       <span class="t-name">{{ node.name }}</span>
@@ -15,6 +30,8 @@
       v-if="node.type === 'dir' && node.open"
       :nodes="node.children || []"
       :mode="mode"
+      :selectable="selectable"
+      :status-tags="statusTags"
       :depth="depth + 1"
     />
 
@@ -25,11 +42,21 @@
       :data-rel-path="node.rel_path"
       :style="{ paddingLeft: (6 + depth * 16) + 'px' }"
     >
+      <input
+        v-if="selectable"
+        :key="`f-${node.id}-${node.checked}`"
+        type="checkbox"
+        class="tnode-check"
+        :checked="isFileChecked(node)"
+        title="勾选该文件参与传输"
+        @click.stop
+        @change="onFileCheck(node, $event)"
+      />
       <span class="caret-spacer"></span>
       <span class="t-ic file"><SvgIcon name="file" size="1em" /></span>
       <span class="t-name">{{ node.name }}</span>
       <span class="t-meta">{{ fmtSize(node.size) }}</span>
-      <span v-if="mode === 'src'" class="tag" :class="statusClass(node)" :title="statusTitle(node)">
+      <span v-if="showStatusTags" class="tag" :class="statusClass(node)" :title="statusTitle(node)">
         <BusySpinner v-if="node.state === 'run'" :size="12" />
         <SvgIcon v-else :name="statusIcon(node)" size="1em" />
         {{ statusText(node) }}
@@ -42,15 +69,58 @@
 import BusySpinner from "@/components/base/BusySpinner.vue";
 import SvgIcon from "@/components/icons/SvgIcon.vue";
 
+import { computed } from "vue";
+
 defineOptions({ name: 'CrossTransferTree' })
 
-defineProps({
+const props = defineProps({
   nodes: { type: Array, default: () => [] },
   mode: { type: String, default: 'src' },
+  // selectable：显示文件级勾选框（勾选状态写回节点的 checked 字段，
+  // false = 排除；未交互节点保持 undefined = 默认参与传输）。
+  selectable: { type: Boolean, default: false },
+  // statusTags：是否显示秒传状态标签；未显式传入时按 mode 推导
+  // （src 树显示、dst 树不显示），普传场景可显式 false 关闭。
+  statusTags: { type: Boolean, default: undefined },
+  // expandControls：是否显示"全部展开 / 全部折叠"工具条（仅根节点渲染一次）。
+  expandControls: { type: Boolean, default: false },
   depth: { type: Number, default: 0 }
 })
 
+// 兼容原行为：mode === 'src' 时显示状态标签。
+const showStatusTags = computed(() =>
+  props.statusTags === undefined ? props.mode === 'src' : props.statusTags,
+)
+
 const toggle = (node) => { node.open = !node.open }
+
+// 全部展开 / 全部折叠：递归设置所有目录节点的 open 状态（文件节点不受影响）。
+const setAllExpanded = (list, open) => {
+  for (const n of list || []) {
+    if (n.type !== 'dir') continue
+    n.open = open
+    setAllExpanded(n.children || [], open)
+  }
+}
+
+// ── 文件级勾选 ─────────────────────────────
+// 语义：file.checked === false 表示排除，其余（true/undefined）表示参与传输，
+// 与"扫描后默认全部参与"的既有行为兼容；目录框由子树推导（全勾/半选）。
+const isFileChecked = (node) => node.checked !== false
+const dirAllChecked = (node) => (node.children || []).every((c) => (c.type === 'dir' ? dirAllChecked(c) : isFileChecked(c)))
+const dirAnyChecked = (node) => (node.children || []).some((c) => (c.type === 'dir' ? dirAnyChecked(c) : isFileChecked(c)))
+const dirIndeterminate = (node) => !dirAllChecked(node) && dirAnyChecked(node)
+const setSubtreeChecked = (node, val) => {
+  if (node.type === 'dir') {
+    for (const c of node.children || []) setSubtreeChecked(c, val)
+    return
+  }
+  node.checked = val
+}
+// 以 DOM 原生 checked 为准写回 model（配合 :key 强制重建，
+// 避免 @click.prevent 回滚导致"状态已变、勾选框仍显示旧值"）。
+const onDirCheck = (node, event) => setSubtreeChecked(node, event.target.checked)
+const onFileCheck = (node, event) => { node.checked = event.target.checked }
 
 const fmtSize = (b) => {
   const u = ['B', 'KB', 'MB', 'GB', 'TB']
@@ -110,6 +180,10 @@ const statusTitle = (n) => {
 
 <style scoped>
 .tnode { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: var(--radius-control); color: var(--text-main, var(--text)); }
+.tnode-check { flex: 0 0 auto; width: 14px; height: 14px; margin: 0; cursor: pointer; accent-color: #3978ea; }
+.tree-expand-bar { display: flex; align-items: center; gap: 8px; padding: 3px 8px; border-bottom: 1px solid var(--border); }
+.tree-expand-bar button { padding: 1px 9px; font-size: 12px; border: 1px solid var(--border); border-radius: 999px; background: transparent; color: var(--text-main, var(--text)); cursor: pointer; }
+.tree-expand-bar button:hover { border-color: #3978ea; color: #3978ea; }
 .tnode:hover { background: rgba(127,127,127,.1); }
 .tnode.file.probing { background: rgba(217,119,6,.12); outline: 1px solid rgba(217,119,6,.25); }
 .tnode.folder { cursor: pointer; }

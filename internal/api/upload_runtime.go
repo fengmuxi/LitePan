@@ -35,6 +35,48 @@ func (h *Handler) getUploadRuntime(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, payload)
 }
 
+func (h *Handler) getUploadTempUsage(w http.ResponseWriter, r *http.Request) {
+	if h.uploads == nil {
+		writeErr(w, domain.Errorf(domain.CodeInternal, "上传服务未就绪"))
+		return
+	}
+	used, quota := h.uploads.TempUsage()
+	writeOK(w, map[string]any{
+		"used_bytes":  used,
+		"quota_bytes": quota,
+		"unlimited":   quota <= 0,
+	})
+}
+
+func (h *Handler) getUploadTempOrphans(w http.ResponseWriter, r *http.Request) {
+	if h.uploads == nil {
+		writeErr(w, domain.Errorf(domain.CodeInternal, "上传服务未就绪"))
+		return
+	}
+	report, err := h.uploads.ScanOrphanTempFiles()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeOK(w, report)
+}
+
+func (h *Handler) cleanupUploadTempOrphans(w http.ResponseWriter, r *http.Request) {
+	if h.uploads == nil {
+		writeErr(w, domain.Errorf(domain.CodeInternal, "上传服务未就绪"))
+		return
+	}
+	deleted, freed, err := h.uploads.CleanupOrphanTempFilesNow()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeOK(w, map[string]any{
+		"deleted_count": deleted,
+		"freed_bytes":   freed,
+	})
+}
+
 type updateUploadRuntimeReq struct {
 	Concurrency int `json:"concurrency"`
 }

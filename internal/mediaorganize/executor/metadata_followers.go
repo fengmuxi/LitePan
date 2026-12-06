@@ -124,6 +124,11 @@ func matchMetadataFollowers(
 }
 
 func (e *Executor) moveMetadataFollowers(sourceDirID, targetParentID string, triples []metadataRelocation) {
+	if e.isCross() {
+		// 跨盘整理：附属文件走跨盘传输，直接按新名上传到目标账号目录。
+		e.crossMoveMetadataFollowers(sourceDirID, targetParentID, triples)
+		return
+	}
 	ids := make([]string, 0, len(triples))
 	for _, triple := range triples {
 		ids = append(ids, triple.id)

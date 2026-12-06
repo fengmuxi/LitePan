@@ -171,6 +171,9 @@ func (a *App) Run(ctx context.Context) error {
 	if a.automation != nil {
 		a.automation.Start(ctx)
 	}
+	if a.mediaOrganize != nil {
+		a.mediaOrganize.Start(ctx)
+	}
 	if a.fuse != nil {
 		a.fuse.Start(ctx)
 	}
@@ -220,6 +223,10 @@ func (a *App) Shutdown(ctx context.Context) error {
 	a.log.Info("正在优雅关闭各组件")
 	if a.sched != nil {
 		a.sched.Stop()
+	}
+	// 定时调度循环停止；正在执行的整理任务随进程退出，与手动触发行为一致。
+	if a.mediaOrganize != nil {
+		a.mediaOrganize.Stop()
 	}
 	if a.httpBaseCancel != nil {
 		a.httpBaseCancel()

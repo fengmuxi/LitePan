@@ -2,11 +2,18 @@
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { accountsApi } from "@/api/accounts";
 import type { Account } from "@/api/types";
-import { enqueueCrossTransferPlainStream, type CrossTransferPlainEnqueueResult } from "@/api/crossTransfer";
+import {
+  enqueueCrossTransferPlainStream,
+  scanCrossTransferSourceStream,
+  type CrossTransferPlainEnqueueResult,
+  type CrossTransferScanFile,
+} from "@/api/crossTransfer";
 import type { FolderSelection } from "@/components/file/FolderSelector.vue";
 import { getApiErrorMessage } from "@/api/client";
 import { toast } from "@/composables/useToast";
 import FolderPickerModal from "@/components/file/FolderPickerModal.vue";
+import CrossTransferTree from "@/components/admin/CrossTransferTree.vue";
+import BusySpinner from "@/components/base/BusySpinner.vue";
 import "@/styles/cross-transfer.css";
 import SvgIcon from "@/components/icons/SvgIcon.vue";
 
@@ -61,6 +68,86 @@ const plainMetrics = computed(() => {
   };
 });
 const tasksHref = "/?taskPanel=relay";
+
+// 源目录文件清单：选完源目录后自动扫描，支持文件级勾选（默认全部参与）。
+const plainTree = ref<any[] | null>(null);
+const plainFiles = ref<CrossTransferScanFile[]>([]);
+const plainScanning = ref(false);
+const plainScanError = ref("");
+const plainScanProgress = ref({ directories: 0, files: 0 });
+const plainCheckedCount = computed(() => {
+  let count = 0;
+  const walk = (nodes: any[]) => {
+    for (const n of nodes || []) {
+      if (n.type === "dir") { walk(n.children || []); continue; }
+      if (n.checked !== false && n.rel_path) count++;
+    }
+  };
+  walk(plainTree.value || []);
+  return count;
+});
+
+async function scanPlainSources() {
+  if (!src.value || plainScanning.value) return;
+  plainScanning.value = true;
+  plainScanError.value = "";
+  plainTree.value = null;
+  plainFiles.value = [];
+  plainScanProgress.value = { directories: 0, files: 0 };
+  try {
+    let scan: { tree?: any[]; files?: CrossTransferScanFile[] } | null = null;
+    for await (const message of scanCrossTransferSourceStream({
+      source_account_id: src.value.accId,
+      method: "sha1",
+      sources: src.value.sources.map((item) => ({
+        parent_id: item.parentId,
+        display_path: item.path || "/",
+        ancestor_ids: item.ancestorIds,
+      })),
+    })) {
+      if (message.event === "progress") {
+        plainScanProgress.value = {
+          directories: Number(message.directories || 0),
+          files: Number(message.files || 0),
+        };
+      } else if (message.event === "end") {
+        scan = message.result as { tree?: any[]; files?: CrossTransferScanFile[] };
+      } else if (message.event === "error") {
+        throw new Error(String(message.message || "扫描源目录失败"));
+      }
+    }
+    if (!scan) throw new Error("扫描未返回结果");
+    plainTree.value = scan.tree || [];
+    plainFiles.value = scan.files || [];
+  } catch (e) {
+    plainScanError.value = getApiErrorMessage(e, "扫描源目录失败");
+  } finally {
+    plainScanning.value = false;
+  }
+}
+
+function setAllPlainChecked(val: boolean) {
+  const walk = (nodes: any[]) => {
+    for (const n of nodes || []) {
+      if (n.type === "dir") { walk(n.children || []); continue; }
+      n.checked = val;
+    }
+  };
+  walk(plainTree.value || []);
+}
+
+/** 收集勾选的文件清单（checked === false 为排除，其余默认参与）。 */
+function collectPlainCheckedFiles(): CrossTransferScanFile[] {
+  const checked = new Set<string>();
+  const walk = (nodes: any[]) => {
+    for (const n of nodes || []) {
+      if (n.type === "dir") { walk(n.children || []); continue; }
+      if (n.checked !== false && n.rel_path) checked.add(n.rel_path);
+    }
+  };
+  walk(plainTree.value || []);
+  return plainFiles.value.filter((f) => checked.has(f.rel_path));
+}
 
 const pickerOpen = ref(false);
 const pickerMode = ref<"src" | "dst">("src");
@@ -167,6 +254,8 @@ function onPickerResolve(payload: {
       sources: selected,
     };
     toast.success(`已选择 ${selected.length} 个源目录`);
+    // 选完源目录即扫描文件清单，供文件级勾选。
+    void scanPlainSources();
   } else {
     dst.value = {
       accId: payload.accountId,
@@ -203,6 +292,11 @@ const canStart = computed(() => {
 
 async function startTransfer() {
   if (!canStart.value || !src.value || !dst.value) return;
+  const selected = collectPlainCheckedFiles();
+  if (!selected.length) {
+    toast.warning("没有勾选任何文件，请先在文件列表勾选要传输的文件");
+    return;
+  }
   running.value = true;
   result.value = null;
   enqueueProgress.value = { stage: "scan", directories: 0, files: 0, total: 0, processed: 0, enqueued: 0, skipped: 0, failed: 0 };
@@ -221,6 +315,13 @@ async function startTransfer() {
         parent_id: item.parentId,
         display_path: item.path || "/",
         ancestor_ids: item.ancestorIds,
+      })),
+      files: selected.map((f) => ({
+        source_file_id: f.source_file_id,
+        rel_path: f.rel_path,
+        rel_dir: f.rel_dir,
+        name: f.name,
+        size: f.size,
       })),
       conflict: conflict.value,
     })) {
@@ -302,9 +403,28 @@ async function startTransfer() {
                 <SvgIcon name="folder" size="1em" />
                 <span class="src-item-path" :title="item.path">{{ item.path || "/" }}</span>
               </div>
-              <p class="src-tip"><SvgIcon name="circle-info" size="1em" /> 将保留目录结构、包含全部子目录与文件</p>
+              <div v-if="plainScanning" class="plain-scan-tip">
+                <BusySpinner :size="12" />
+                <span>正在扫描文件清单…已发现 {{ plainScanProgress.files }} 个文件</span>
+              </div>
+              <div v-else-if="plainScanError" class="plain-scan-tip error">
+                <span>{{ plainScanError }}</span>
+                <button type="button" class="plain-retry-btn" @click="scanPlainSources">重试</button>
+              </div>
+              <template v-else-if="plainTree && plainTree.length">
+                <div class="tree-select-bar">
+                  <span class="tsb-hint">勾选要传输的文件（默认全部参与）</span>
+                  <button type="button" class="tsb-btn" @click="setAllPlainChecked(true)">全选</button>
+                  <button type="button" class="tsb-btn" @click="setAllPlainChecked(false)">清空</button>
+                  <span class="tsb-stat">已选 <b>{{ plainCheckedCount }}</b>/{{ plainFiles.length }} 个文件</span>
+                </div>
+                <div class="plain-tree-host">
+                  <CrossTransferTree :nodes="plainTree" mode="plain" selectable :status-tags="false" expand-controls :depth="0" />
+                </div>
+              </template>
+              <p v-else class="src-tip"><SvgIcon name="circle-info" size="1em" /> 未发现文件</p>
             </div>
-            <div v-else class="tree-empty">选择源目录后，将按目录整树传输，不探测秒传指纹</div>
+            <div v-else class="tree-empty">选择源目录后将扫描文件清单，可勾选部分文件传输</div>
           </div>
         </div>
 
@@ -456,6 +576,19 @@ async function startTransfer() {
 .src-item > i, .src-item > .lp-svg-icon { color: #f59e0b; }
 .src-item-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .src-tip { margin-top: 8px; font-size: 12px; color: var(--text-secondary); display: flex; gap: 6px; align-items: center; }
+
+/* 文件清单扫描与勾选 */
+.plain-scan-tip { display: flex; align-items: center; gap: 8px; padding: 6px 8px; font-size: 12px; color: var(--text-secondary); }
+.plain-scan-tip.error { color: #dc2626; }
+.plain-retry-btn { padding: 1px 10px; font-size: 12px; border: 1px solid var(--border-color, var(--border)); border-radius: var(--radius-pill, 999px); background: transparent; color: var(--text-main, var(--text)); cursor: pointer; }
+.plain-retry-btn:hover { border-color: var(--primary-color, #3978ea); color: var(--primary-color, #3978ea); }
+.tree-select-bar { display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-bottom: 1px solid var(--border-color, var(--border)); }
+.tsb-hint { color: var(--text-secondary); font-size: 12px; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tsb-btn { padding: 1px 9px; font-size: 12px; border: 1px solid var(--border-color, var(--border)); border-radius: 999px; background: transparent; color: var(--text-main, var(--text)); cursor: pointer; }
+.tsb-btn:hover { border-color: var(--primary-color, #3978ea); color: var(--primary-color, #3978ea); }
+.tsb-stat { color: var(--text-secondary); font-size: 12px; white-space: nowrap; }
+.tsb-stat b { color: var(--primary-color, #3978ea); }
+.plain-tree-host { max-height: 260px; overflow: auto; margin-top: 4px; }
 
 /* 底部操作条 */
 .ct-plain-footer {

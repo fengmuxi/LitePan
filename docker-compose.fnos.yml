@@ -4,10 +4,13 @@ services:
     container_name: litepan
     environment:
       - TZ=Asia/Shanghai
+    # 相对路径：先 cd 到本文件所在目录再 docker compose up -d。
+    # 飞牛的 Docker 目录保持 POSIX ACL，适合容器读写；不要硬编码 /volN 物理路径，
+    # 不同设备存储卷编号不同。FPK 安装请改用应用共享目录（TRIM_DATA_SHARE_PATHS）。
     volumes:
-      - /vol1/1000/docker/litepango/data:/app/data
-      - /vol1/1000/docker/litepango/strm:/app/strm
-      - /vol1/1000/docker/litepango/mounts:/app/mounts:shared
+      - ./data:/app/data
+      - ./strm:/app/strm
+      - ./mounts:/app/mounts:shared
     devices:
       - /dev/fuse:/dev/fuse
     privileged: true

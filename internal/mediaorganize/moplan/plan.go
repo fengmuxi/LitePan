@@ -36,9 +36,11 @@ type Plan struct {
 	CreatedAt      string           `json:"created_at"`
 	TargetRootID   string           `json:"target_root_id"`
 	TargetParentID string           `json:"target_parent_id"`
-	Actions        []PlanAction     `json:"actions,omitempty"`
-	Skipped        []map[string]any `json:"skipped,omitempty"`
-	Diagnostics    map[string]any   `json:"diagnostics,omitempty"`
+	// TargetAccountID 跨盘整理时的目标账号；0 或等于任务账号表示同盘整理。
+	TargetAccountID int64            `json:"target_account_id,omitempty"`
+	Actions         []PlanAction     `json:"actions,omitempty"`
+	Skipped         []map[string]any `json:"skipped,omitempty"`
+	Diagnostics     map[string]any   `json:"diagnostics,omitempty"`
 }
 
 func (p Plan) MarshalJSON() ([]byte, error) {

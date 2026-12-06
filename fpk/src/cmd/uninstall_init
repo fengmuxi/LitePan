@@ -1,0 +1,39 @@
+#!/bin/bash
+### 卸载前：停止服务，并把旧版本误写安装目录下的数据抢救到共享目录
+### 平台卸载会删除 target，必须在此阶段完成迁移，否则数据库和 secret.key 丢失。
+
+APP_NAME="${TRIM_APPNAME:-LitePan}"
+DESK="${TRIM_APPDEST:-/var/apps/${APP_NAME}/target}"
+SHARE="${TRIM_DATA_SHARE_PATHS:-}"
+case "$SHARE" in
+    [A-Za-z]:/*) ;;
+    *) SHARE="${SHARE%%:*}" ;;
+esac
+if [ -z "$SHARE" ] || [ ! -d "$SHARE" ]; then
+    SHARE=""
+    for cand in "/var/apps/${APP_NAME}/share/${APP_NAME}" "/var/apps/${APP_NAME}/shares/${APP_NAME}"; do
+        if [ -d "$cand" ]; then SHARE="$cand"; break; fi
+    done
+fi
+
+fail() {
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        echo "$1" > "$TRIM_TEMP_LOGFILE"
+    fi
+    exit 1
+}
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+
+if [ -x "$DIR/main" ]; then
+    "$DIR/main" stop
+fi
+
+# 旧版本因 load_env 未 export，数据实际落在 $DESK/data。
+# 卸载前复制到共享目录；若复制失败则中止卸载，避免不可逆的数据丢失。
+if [ -f "$DESK/data/litepan.db" ] && [ ! -f "$SHARE/data/litepan.db" ]; then
+    mkdir -p "$SHARE/data" || fail "无法创建共享数据目录 ${SHARE}/data，已中止卸载以免丢失数据。"
+    cp -a "$DESK/data/." "$SHARE/data/" || fail "无法把 ${DESK}/data 迁移到 ${SHARE}/data，已中止卸载以免丢失数据。"
+fi
+
+exit 0

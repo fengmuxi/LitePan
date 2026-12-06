@@ -32,6 +32,14 @@ func (m *Manager) RefreshConcurrencyLimit(ctx context.Context) int {
 	return limit
 }
 
+// TempUsage 返回当前跨盘下载任务预占的临时空间与配置上限（字节）。
+// quota<=0 表示不限；两者均在 mu 保护下读取，避免与准入/释放竞态。
+func (m *Manager) TempUsage() (used, quota int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.tempReservedBytes, m.tempQuotaBytes
+}
+
 // RefreshTempQuota 刷新跨盘下载临时文件总配额（MB 转字节），0 表示不限制。
 // 调小配额不回收已占用空间，只阻止新的下载任务准入。
 func (m *Manager) RefreshTempQuota(ctx context.Context) int64 {
@@ -92,6 +100,29 @@ func (m *Manager) releaseTaskTempBytes(taskID string) {
 	}
 	m.mu.Unlock()
 	m.runCond.Broadcast()
+}
+
+// releaseTaskTempBytesIfTerminal 仅在任务已离开活动队列（失败/取消/成功）时
+// 释放预扣配额；暂停/等待中的任务保留预扣（文件还在，恢复后继续用）。
+// 返回是否真正释放，供调用方决定是否广播唤醒等待中的下载任务。
+func (m *Manager) releaseTaskTempBytesIfTerminal(taskID string) bool {
+	m.mu.Lock()
+	st, ok := m.tasks[taskID]
+	// 暂停不是终态：临时文件还在，用户恢复后继续用，预扣必须保留，
+	// 否则恢复时会重新预扣导致配额重复计数。
+	if !ok || st.tempReserved <= 0 || isActiveUploadStatus(st.Status) || st.Status == StatusPaused {
+		m.mu.Unlock()
+		return false
+	}
+	size := st.tempReserved
+	st.tempReserved = 0
+	m.tempReservedBytes -= size
+	if m.tempReservedBytes < 0 {
+		m.tempReservedBytes = 0
+	}
+	m.mu.Unlock()
+	m.runCond.Broadcast()
+	return true
 }
 
 // releaseTempBytesSize 按字节数释放，供启动校准后按实际文件大小回收的场景使用。

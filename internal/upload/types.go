@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"litepan/internal/domain"
 	"litepan/pkg/speedsmoother"
 )
 
@@ -43,10 +44,19 @@ type Task struct {
 	Result              map[string]any `json:"result,omitempty"`
 	CleanupLocalMode    string         `json:"cleanup_local_mode,omitempty"`
 	CleanupLocalPath    string         `json:"cleanup_local_path,omitempty"`
-	QueueOrder          int            `json:"queue_order"`
-	CreatedAt           float64        `json:"created_at"`
-	UpdatedAt           float64        `json:"updated_at"`
+	SourceParentID      string         `json:"source_parent_id,omitempty"`
+	// DeleteSourceOnSuccess 跨盘整理场景：上传成功后自动删除源盘文件。
+	DeleteSourceOnSuccess bool `json:"delete_source_on_success,omitempty"`
+	// SourceCleanupDirs 删源后需要依次清理的源端空目录（深层优先）。
+	SourceCleanupDirs []domain.SourceCleanupDir `json:"source_cleanup_dirs,omitempty"`
+	QueueOrder        int                       `json:"queue_order"`
+	CreatedAt         float64                   `json:"created_at"`
+	UpdatedAt         float64                   `json:"updated_at"`
 }
+
+// OrganizeRelayClientPrefix 标记由目录整理 relay 入队的上传任务。
+// worker 只对这类任务在 success 落盘前完成删源与空目录清理，避免影响其他跨盘任务。
+const OrganizeRelayClientPrefix = "media-organize:"
 
 const (
 	StatusPending  = "pending"
@@ -134,6 +144,18 @@ func isResumableUploadStatus(status string) bool {
 	return status == StatusPaused || status == StatusFailed || status == StatusCanceled
 }
 
+// isDedupableUploadStatus 判断同 ClientTaskID 是否仍应阻止新任务入队。
+// failed/canceled/success/skipped 都允许用同一键重新创建，避免整理任务失败后无法重试。
+func isDedupableUploadStatus(status string) bool {
+	return status == StatusPending || status == StatusRunning || status == StatusPaused
+}
+
+// IsActiveClientTask 判断同 ClientTaskID 是否仍有活跃任务占用。
+// 供跨盘整理在秒传探测前跳过已排队的同一源文件。
+func IsActiveClientTask(status string) bool {
+	return isDedupableUploadStatus(status)
+}
+
 func isCompletedUploadStatus(status string) bool {
 	return status == StatusSuccess || status == StatusSkipped
 }
@@ -149,7 +171,10 @@ func pausedMessage(st *taskState) string {
 }
 
 type CreateParams struct {
-	ClientTaskID      string
+	ClientTaskID string
+	// DedupeActiveOnly 只与 pending/running/paused 的同键任务去重；
+	// 已终态任务会释放该键，允许失败重试或下一轮重新入队。
+	DedupeActiveOnly  bool
 	BatchID           string
 	BatchName         string
 	BatchRootID       string
@@ -165,6 +190,8 @@ type CreateParams struct {
 	SourceAccountName string
 	SourceDriverType  string
 	SourceFileID      string
+	// SourceParentID 源文件所在父目录 ID，供跨盘整理任务成功后删除源文件使用。
+	SourceParentID    string
 	RelPath           string
 	RelDir            string
 	TargetPath        string
@@ -172,6 +199,10 @@ type CreateParams struct {
 	LocalPath         string
 	CleanupLocalMode  string
 	CleanupLocalPath  string
+	// DeleteSourceOnSuccess 跨盘整理场景：目标盘上传成功后自动删除源盘文件（move 语义）。
+	DeleteSourceOnSuccess bool
+	// SourceCleanupDirs 删源后需要清理的源端空目录（深层优先）。
+	SourceCleanupDirs []domain.SourceCleanupDir
 	TotalBytes        int64
 	ConflictPolicy    string
 	Phase             string

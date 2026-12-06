@@ -1,0 +1,10 @@
+#!/bin/bash
+### 升级前（本地 fpk 暂不支持就地升级，此脚本为云端升级预留）：停止服务
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+
+if [ -x "$DIR/main" ]; then
+    "$DIR/main" stop
+fi
+
+exit 0

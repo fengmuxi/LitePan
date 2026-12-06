@@ -1,0 +1,166 @@
+#!/bin/bash
+### 修改运行设置后：重写运行配置并启动服务
+### 空值字段表示"保持不变"；目录类配置会重新创建
+
+set -u
+
+APP_NAME="${TRIM_APPNAME:-LitePan}"
+DESK="${TRIM_APPDEST:-/var/apps/${APP_NAME}/target}"
+ETC_DIR="${TRIM_PKGETC:-/var/apps/${APP_NAME}/etc}"
+VAR_DIR="${TRIM_PKGVAR:-/var/apps/${APP_NAME}/var}"
+ENV_FILE="$ETC_DIR/litepan.env"
+
+fail() {
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        echo "$1" > "$TRIM_TEMP_LOGFILE"
+    fi
+    exit 1
+}
+
+# fnOS 合规：目录参数必须限制在应用共享目录或用户已授权目录内，
+# 避免以 root 身份越权读写其他应用数据。与 install_callback 保持一致。
+canon_path() {
+    local p="$1"
+    if command -v readlink >/dev/null 2>&1; then
+        readlink -m -- "$p" 2>/dev/null && return 0
+    fi
+    while :; do
+        case "$p" in */) p="${p%/}" ;; *) break ;; esac
+    done
+    printf '%s\n' "$p"
+}
+
+path_within() {
+    local child="$1" root="$2"
+    [ -n "$root" ] || return 1
+    [ "$child" = "$root" ] && return 0
+    case "$child" in "$root"/*) return 0 ;; *) return 1 ;; esac
+}
+
+validate_strm_dir() {
+    local dir="$1" child root
+    [ -n "$dir" ] || return 1
+    case "$dir" in /*) ;; *) return 1 ;; esac
+    case "$dir" in
+        / | */@appdata | */@appdata/* | */@appconf | */@appconf/* | */@appcenter | */@appcenter/* | */@apptemp | */@apptemp/* | */@apphome | */@apphome/*)
+            return 1
+            ;;
+    esac
+    child="$(canon_path "$dir")" || return 1
+    [ -n "$child" ] || return 1
+    while IFS= read -r root; do
+        [ -n "$root" ] || continue
+        case "$root" in [A-Za-z]:/*) continue ;; esac
+        root="$(canon_path "$root")" || continue
+        path_within "$child" "$root" && return 0
+    done <<EOF
+$(printf '%s\n' "${TRIM_DATA_SHARE_PATHS:-}" "${TRIM_DATA_ACCESSIBLE_PATHS:-}" | tr ':' '\n')
+EOF
+    return 1
+}
+
+# 旧版本因 load_env 未 export 把数据写在 $DESK/data；改配置后同样需要迁移。
+MIGRATE_ERR=""
+migrate_legacy() {
+    local old_data="$1" new_data="$2" old_strm="$3" new_strm="$4"
+    if [ "$new_data" != "$old_data" ] && [ -f "$old_data/litepan.db" ]; then
+        if [ -f "$new_data/litepan.db" ]; then
+            rm -rf "${old_data:?}"
+        elif [ -z "$(ls -A "$new_data" 2>/dev/null)" ]; then
+            mkdir -p "$new_data" || { MIGRATE_ERR="创建 ${new_data} 失败"; return 1; }
+            if cp -a "$old_data/." "$new_data/"; then
+                rm -rf "${old_data:?}"
+            else
+                rm -rf "${new_data:?}"
+                MIGRATE_ERR="从 ${old_data} 迁移数据失败"; return 1
+            fi
+        fi
+    fi
+    if [ "$new_strm" != "$old_strm" ] && [ -d "$old_strm" ] \
+        && [ -n "$(ls -A "$old_strm" 2>/dev/null)" ] \
+        && [ -z "$(ls -A "$new_strm" 2>/dev/null)" ]; then
+        mkdir -p "$new_strm" || { MIGRATE_ERR="创建 ${new_strm} 失败"; return 1; }
+        cp -a "$old_strm/." "$new_strm/" || { MIGRATE_ERR="从 ${old_strm} 迁移 STRM 失败"; return 1; }
+        rm -rf "${old_strm:?}"
+    fi
+    return 0
+}
+
+# 共享目录解析（与 install_callback 一致）：数据默认落在共享文件夹，
+# PKGVAR 只保证升级保留、卸载后可能被平台清除，不再作为数据目录默认值。
+SHARE="${TRIM_DATA_SHARE_PATHS:-}"
+case "$SHARE" in
+    [A-Za-z]:/*) ;;
+    *) SHARE="${SHARE%%:*}" ;;
+esac
+if [ -n "$SHARE" ] && [ ! -d "$SHARE" ]; then
+    mkdir -p "$SHARE" 2>/dev/null || true
+fi
+if [ -z "$SHARE" ] || [ ! -d "$SHARE" ]; then
+    SHARE=""
+    # 官方两种软链拼写（share/ 与 shares/）都兼容。
+    for cand in "/var/apps/${APP_NAME}/share/${APP_NAME}" "/var/apps/${APP_NAME}/shares/${APP_NAME}"; do
+        if [ -d "$cand" ]; then SHARE="$cand"; break; fi
+    done
+fi
+[ -d "$SHARE" ] || SHARE="$VAR_DIR"
+
+# 读取现有配置作为默认值
+OLD_DATA_DIR="$SHARE/data"
+OLD_STRM_DIR=""
+OLD_MOUNT_ROOT=""
+OLD_PORT="5211"
+OLD_LOG_LEVEL="info"
+if [ -f "$ENV_FILE" ]; then
+    # shellcheck disable=SC1090
+    . "$ENV_FILE"
+    OLD_DATA_DIR="${LITEPAN_DATA_DIR:-$OLD_DATA_DIR}"
+    OLD_STRM_DIR="${LITEPAN_STRM_DIR:-}"
+    OLD_MOUNT_ROOT="${LITEPAN_MOUNT_ROOT:-}"
+    OLD_PORT="${LITEPAN_LISTEN:-}"
+    OLD_PORT="${OLD_PORT##*:}"
+    [ -n "$OLD_PORT" ] || OLD_PORT="5211"
+    OLD_LOG_LEVEL="${LITEPAN_LOG_LEVEL:-info}"
+fi
+
+PORT="${wizard_port:-$OLD_PORT}"
+case "$PORT" in
+    '' | *[!0-9]*) PORT="$OLD_PORT" ;;
+esac
+
+LOG_LEVEL="${wizard_log_level:-$OLD_LOG_LEVEL}"
+case "$LOG_LEVEL" in
+    info | debug | warn | error) ;;
+    *) LOG_LEVEL="$OLD_LOG_LEVEL" ;;
+esac
+
+STRM_DIR="${wizard_strm_dir:-$OLD_STRM_DIR}"
+if [ -n "$STRM_DIR" ] && ! validate_strm_dir "$STRM_DIR"; then
+    fail "STRM 输出目录必须位于 LitePan 共享目录或已在「系统设置 → 应用」中授权给 LitePan 的文件夹内，且不能是 @appdata 等系统应用目录。当前值：${STRM_DIR}"
+fi
+MOUNT_ROOT="$OLD_MOUNT_ROOT"
+if [ -z "$MOUNT_ROOT" ]; then
+    MOUNT_ROOT="$SHARE/mounts"
+fi
+
+migrate_legacy "$DESK/data" "$OLD_DATA_DIR" "$DESK/strm" "$STRM_DIR" || fail "$MIGRATE_ERR"
+
+mkdir -p "$OLD_DATA_DIR" "$VAR_DIR/log" "$STRM_DIR" "$MOUNT_ROOT" \
+    || fail "创建 LitePan 数据目录失败，请检查存储空间是否可用。"
+
+cat > "$ENV_FILE" <<EOF
+# 由 fpk 配置脚本生成；手工修改后请重启应用
+LITEPAN_DATA_DIR="$OLD_DATA_DIR"
+LITEPAN_STRM_DIR="$STRM_DIR"
+LITEPAN_MOUNT_ROOT="$MOUNT_ROOT"
+LITEPAN_LISTEN=":$PORT"
+LITEPAN_LOG_LEVEL="$LOG_LEVEL"
+EOF
+chmod 600 "$ENV_FILE" 2>/dev/null
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ -x "$DIR/main" ]; then
+    "$DIR/main" start || fail "LitePan 已保存配置，但启动失败，请查看应用日志。"
+fi
+
+exit 0
