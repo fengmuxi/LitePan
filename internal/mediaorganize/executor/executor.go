@@ -165,6 +165,9 @@ func (e *Executor) FinalizeEmptyDirCleanup() int {
 			removed++
 		}
 	}
+	if rootID := strings.TrimSpace(e.plan.TargetParentID); rootID != "" {
+		removed += e.sweepEmptySourceDirs(rootID)
+	}
 	return removed
 }
 
@@ -202,6 +205,76 @@ func (e *Executor) cleanupLeftoverWholeMoveDirs() int {
 			e.log(fmt.Sprintf("[执行] 清理整体搬运后遗留的源空目录 %s", current.Name))
 		}
 	}
+	return removed
+}
+
+// protectedTargetDirs 收集不能作为源空目录删除的目标目录 ID。
+// 目标根目录可能在任务源根目录内部；这类目录以及本轮创建/复用的目标目录，
+// 即使暂时为空也不能被源目录清扫误删。
+func (e *Executor) protectedTargetDirs() map[string]struct{} {
+	protected := map[string]struct{}{}
+	if id := strings.TrimSpace(e.plan.TargetRootID); id != "" {
+		protected[id] = struct{}{}
+	}
+	for _, action := range e.plan.Actions {
+		if action.Kind == moplan.ActionKindEnsureDir || action.Kind == moplan.ActionKindMoveAndRenameDir {
+			if id := strings.TrimSpace(action.ResolvedID); id != "" {
+				protected[id] = struct{}{}
+			}
+			if id := strings.TrimSpace(action.TargetParentID); id != "" && !strings.HasPrefix(id, "ref:") {
+				protected[id] = struct{}{}
+			}
+		}
+		if id := strings.TrimSpace(e.resolved[action.ID]); id != "" {
+			protected[id] = struct{}{}
+		}
+	}
+	return protected
+}
+
+// sweepEmptySourceDirs 从任务源根目录做后序遍历，递归清理源根下所有空文件夹。
+// 任务根目录本身、目标目录树以及任何仍有内容的目录都会保留。
+func (e *Executor) sweepEmptySourceDirs(rootID string) int {
+	protected := e.protectedTargetDirs()
+	removed := 0
+	var walk func(parentID string, depth int)
+	walk = func(parentID string, depth int) {
+		if depth > 50 {
+			return
+		}
+		items, err := e.listDir(parentID, true)
+		if err != nil {
+			return
+		}
+		for _, item := range items {
+			if !item.IsDir || strings.TrimSpace(item.ID) == "" {
+				continue
+			}
+			if _, skip := protected[item.ID]; skip {
+				continue
+			}
+			walk(item.ID, depth+1)
+			current, err := e.listDir(item.ID, true)
+			if err != nil || len(current) > 0 {
+				continue
+			}
+			time.Sleep(verifyAfterMoveDelay)
+			current, err = e.listDir(item.ID, true)
+			if err != nil || len(current) > 0 {
+				continue
+			}
+			if err := e.files.DeleteFiles(e.ctx, e.accountID, []string{item.ID}, parentID); err != nil {
+				if !isDeleteNotFoundError(err) {
+					e.log(fmt.Sprintf("[收尾] 清理源空目录失败 %s: %v", item.Name, err))
+				}
+				continue
+			}
+			removed++
+			e.log(fmt.Sprintf("[收尾] 清理源目录空文件夹 %s", item.Name))
+			e.invalidateDirCache(parentID)
+		}
+	}
+	walk(rootID, 0)
 	return removed
 }
 

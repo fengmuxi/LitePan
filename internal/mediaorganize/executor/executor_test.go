@@ -970,3 +970,34 @@ func TestFinalizeCleansWholeMoveSourceDirWhenTargetAlreadyExists(t *testing.T) {
 		t.Fatalf("父级空目录也应递归删除，root=%+v", fs.dirs["root"])
 	}
 }
+
+func TestFinalizeSweepsSourceRootEmptyDirsButKeepsTarget(t *testing.T) {
+	fs := &deletingExecFS{mockExecFS: mockExecFS{dirs: map[string][]domain.FileItem{
+		"root":        {{ID: "cat", Name: "剧集", IsDir: true}, {ID: "target", Name: "已整理", IsDir: true}},
+		"cat":         {{ID: "year", Name: "2026", IsDir: true}},
+		"year":        {{ID: "show", Name: "多喜一家人", IsDir: true}},
+		"show":        {{ID: "s1", Name: "Season 1", IsDir: true}, {ID: "s2", Name: "Season 2", IsDir: true}},
+		"s1":          {},
+		"s2":          {},
+		"target":      {{ID: "target-show", Name: "多喜一家人", IsDir: true}},
+		"target-show": {},
+	}}}
+	plan := &moplan.Plan{
+		TaskID:         "t1",
+		TargetParentID: "root",
+		TargetRootID:   "target",
+		Actions: []moplan.PlanAction{
+			{ID: "a1", Kind: moplan.ActionKindEnsureDir, TargetParentID: "root", TargetName: "已整理", ResolvedID: "target"},
+		},
+	}
+	ex := executor.New(t.Context(), fs, plan, 1, false, nil, nil)
+	if removed := ex.FinalizeEmptyDirCleanup(); removed != 5 {
+		t.Fatalf("FinalizeEmptyDirCleanup removed=%d, want 5", removed)
+	}
+	if len(fs.dirs["root"]) != 1 || fs.dirs["root"][0].ID != "target" {
+		t.Fatalf("任务根目录应保留且只剩目标树，root=%+v", fs.dirs["root"])
+	}
+	if len(fs.dirs["target"]) != 1 || fs.dirs["target"][0].ID != "target-show" {
+		t.Fatalf("目标目录树不能被源目录清扫误删，target=%+v", fs.dirs["target"])
+	}
+}
