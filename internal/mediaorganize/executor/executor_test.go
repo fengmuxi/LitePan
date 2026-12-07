@@ -908,3 +908,65 @@ func TestApplyDoesNotOverwriteAnotherPlannedSource(t *testing.T) {
 		})
 	}
 }
+
+type deletingExecFS struct {
+	mockExecFS
+}
+
+func (m *deletingExecFS) DeleteFiles(_ context.Context, _ int64, fileIDs []string, parentID string) error {
+	remove := make(map[string]struct{}, len(fileIDs))
+	for _, id := range fileIDs {
+		remove[id] = struct{}{}
+	}
+	keep := make([]domain.FileItem, 0, len(m.dirs[parentID]))
+	for _, item := range m.dirs[parentID] {
+		if _, ok := remove[item.ID]; !ok {
+			keep = append(keep, item)
+		}
+	}
+	m.dirs[parentID] = keep
+	return nil
+}
+
+func TestFinalizeCleansWholeMoveSourceDirWhenTargetAlreadyExists(t *testing.T) {
+	fs := &deletingExecFS{mockExecFS: mockExecFS{dirs: map[string][]domain.FileItem{
+		"root":            {{ID: "show", Name: "多喜一家人 (2026) {tmdb-294498}", IsDir: true}},
+		"show":            {{ID: "season", Name: "Season 1", IsDir: true}},
+		"season":          {{ID: "ep01", Name: "多喜一家人.S01E01.mkv"}},
+		"target-show":     {{ID: "existing-season", Name: "Season 1", IsDir: true}},
+		"existing-season": {},
+	}}}
+	plan := &moplan.Plan{Actions: []moplan.PlanAction{
+		{
+			ID: "a1", Kind: moplan.ActionKindMoveAndRenameDir,
+			SourceID: "season", SourceName: "Season 1", SourceParentID: "show",
+			TargetParentID: "target-show", TargetName: "Season 1",
+			Metadata: map[string]any{"whole_dir_optimization": true},
+		},
+		{
+			ID: "a2", Kind: moplan.ActionKindRelocate,
+			SourceID: "ep01", SourceName: "多喜一家人.S01E01.mkv", SourceParentID: "season",
+			TargetParentID: "ref:a1", TargetName: "多喜一家人.S01E01.mkv", DependsOn: []string{"a1"},
+		},
+		{
+			ID: "a3", Kind: moplan.ActionKindDeleteEmptyDir,
+			SourceID: "show", SourceName: "多喜一家人 (2026) {tmdb-294498}", SourceParentID: "root", DependsOn: []string{"a1"},
+		},
+	}}
+	ex := executor.New(t.Context(), fs, plan, 1, false, nil, nil)
+	if _, err := ex.Apply(); err != nil {
+		t.Fatal(err)
+	}
+	if got := plan.Actions[0].Status; got != "done" {
+		t.Fatalf("复用目标目录动作状态=%s, want done", got)
+	}
+	if removed := ex.FinalizeEmptyDirCleanup(); removed != 2 {
+		t.Fatalf("FinalizeEmptyDirCleanup removed=%d, want 2", removed)
+	}
+	if len(fs.dirs["show"]) != 0 {
+		t.Fatalf("遗留的 Season 1 应被删除，show=%+v", fs.dirs["show"])
+	}
+	if len(fs.dirs["root"]) != 0 {
+		t.Fatalf("父级空目录也应递归删除，root=%+v", fs.dirs["root"])
+	}
+}

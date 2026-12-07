@@ -154,7 +154,7 @@ func (e *Executor) FinalizeEmptyDirCleanup() int {
 	if e == nil || e.files == nil {
 		return 0
 	}
-	removed := 0
+	removed := e.cleanupLeftoverWholeMoveDirs()
 	for _, action := range e.topoSort() {
 		if action.Kind != moplan.ActionKindDeleteEmptyDir || action.Status == "done" {
 			continue
@@ -163,6 +163,43 @@ func (e *Executor) FinalizeEmptyDirCleanup() int {
 		e.finishAction(action, err, "delete_empty_dir_finalize")
 		if err == nil && action.Status == "done" {
 			removed++
+		}
+	}
+	return removed
+}
+
+// cleanupLeftoverWholeMoveDirs 处理整体搬运目录的源目录残留。
+// planner 会把 whole_dir_optimization 的源目录排除出 delete_empty_dir，
+// 因为正常整体搬运会把目录本身移走；但如果目标同名目录已存在，执行器会
+// 复用目标目录并只搬文件，源目录就会空着留下，进而挡住父级空目录清理。
+// 这里只删除“仍在源父目录下且已空”的目录，避免误删已搬到目标侧的同名目录。
+func (e *Executor) cleanupLeftoverWholeMoveDirs() int {
+	removed := 0
+	for _, action := range e.plan.Actions {
+		if action.Kind != moplan.ActionKindMoveAndRenameDir || !metaBool(action.Metadata, "whole_dir_optimization") {
+			continue
+		}
+		if action.SourceID == "" || action.SourceParentID == "" {
+			continue
+		}
+		items, err := e.listDir(action.SourceParentID, true)
+		if err != nil {
+			continue
+		}
+		current := findItem(items, action.SourceID, action.SourceName, "")
+		if current == nil || !current.IsDir {
+			continue
+		}
+		cleanup := moplan.PlanAction{
+			ID:             "cleanup-leftover-" + action.ID,
+			Kind:           moplan.ActionKindDeleteEmptyDir,
+			SourceID:       current.ID,
+			SourceName:     current.Name,
+			SourceParentID: action.SourceParentID,
+		}
+		if err := e.execDeleteEmptyDir(&cleanup); err == nil && cleanup.Status == "done" {
+			removed++
+			e.log(fmt.Sprintf("[执行] 清理整体搬运后遗留的源空目录 %s", current.Name))
 		}
 	}
 	return removed
