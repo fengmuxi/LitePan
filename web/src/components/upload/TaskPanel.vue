@@ -199,7 +199,10 @@
                 <div class="source-cell">{{ taskPanelCategory === "offline" ? row.provider || row.source : row.source }}</div>
                 <div class="status-cell" :class="row.statusClass">
                   <span v-if="showStatusPulse(row)" class="status-pulse" :class="statusPulseClass(row)" aria-hidden="true"></span>
-                  <span class="status-text">{{ row.status }}</span>
+                  <span class="status-main">
+                    <span class="status-text">{{ row.status }}</span>
+                    <span v-if="row.timeText" class="status-time" :title="row.timeHint">{{ row.timeText }}</span>
+                  </span>
                 </div>
                 <div class="tail-cell" :class="{ 'is-active': row.tailActive }">
                   <button
@@ -270,6 +273,9 @@ type PanelRow = {
   status: string;
   statusDetail: string;
   statusClass: string;
+  /** 状态列第二行：统一的时间戳，按状态语义取加入/结束时间 */
+  timeText: string;
+  timeHint: string;
   tail: string;
   tailActive: boolean;
   progress: number;
@@ -603,6 +609,7 @@ function buildUploadRow(task: UploadTask): PanelRow {
     status: uploadStatusLabel(task),
     statusDetail: uploadStatusDetail(task),
     statusClass: displayStatus,
+    ...taskTimeInfo(task, endState),
     tail: endState ? formatTaskEndTime(taskEndAt(task)) : speed,
     tailActive: !endState && speed !== "---",
     progress,
@@ -650,6 +657,7 @@ function buildUploadNodeRow(node: UploadTaskTreeNode): PanelRow {
       status: failed ? "准备失败" : "正在准备",
       statusDetail: String(preparing.error || preparing.message || "正在准备远端目录"),
       statusClass: failed ? "error" : "pending",
+      ...taskTimeInfo(preparing, failed),
       tail: "---",
       tailActive: false,
       progress: Number(preparing.progress || 0),
@@ -700,6 +708,7 @@ function buildUploadNodeRow(node: UploadTaskTreeNode): PanelRow {
     status,
     statusDetail: `${tasks.length} 个文件${failed > 0 ? ` · ${failed} 个失败` : ""}`,
     statusClass,
+    ...taskTimeInfo(representative, state !== "active"),
     tail: state === "done" ? "" : speed > 0 ? `${formatSize(speed)}/s` : "---",
     tailActive: state !== "done" && speed > 0,
     progress,
@@ -732,6 +741,7 @@ function buildRelayRow(task: UploadTask): PanelRow {
     status: relayStatusLabel(task, status),
     statusDetail: relayStatusDetail(task),
     statusClass: relayStatusClass(task),
+    ...taskTimeInfo(task, endState),
     tail: endState ? formatTaskEndTime(taskEndAt(task)) : speed,
     tailActive: !endState && speed !== "---",
     progress: Number(task.progress || 0),
@@ -778,6 +788,7 @@ function buildRelayNodeRow(node: UploadTaskTreeNode): PanelRow {
       ? `${tasks.length} 个文件 · ${failed} 个失败 · ${failureReason}`
       : `${tasks.length} 个文件${failed > 0 ? ` · ${failed} 个失败` : ""}`,
     statusClass: state === "failed" ? "failed" : "downloading",
+    ...taskTimeInfo(representative, state === "failed"),
     tail: speed > 0 ? `${formatSize(speed)}/s` : "---",
     tailActive: speed > 0,
     progress,
@@ -811,6 +822,7 @@ function buildOfflineRow(task: any): PanelRow {
     status: offline.statusText(task),
     statusDetail: detailText,
     statusClass: task.status === "success" ? "success" : task.status === "failed" ? "error" : "downloading",
+    ...taskTimeInfo(task, endState),
     tail: endState ? formatTaskEndTime(taskEndAt(task)) : speedText,
     tailActive: !endState && speedText !== "-",
     progress: Number(task.progress || 0),
@@ -1373,6 +1385,29 @@ function formatTaskEndTime(seconds: number): string {
   const hh = String(date.getHours()).padStart(2, "0");
   const mm = String(date.getMinutes()).padStart(2, "0");
   return `${m}-${d} ${hh}:${mm}`;
+}
+
+/**
+ * 统一时间列：同一位置按任务状态显示最有意义的时间点。
+ * - 终态（成功/失败/取消/跳过）：显示结束时间（updated_at）
+ * - 非终态（等待/进行中/暂停）：显示加入时间（created_at）
+ * 前缀明确语义，避免"这个时间到底是加入还是结束"的歧义。
+ * 聚合行/准备中行传入 raw=null 时不显示。
+ */
+function taskTimeInfo(task: any, isTerminal: boolean): { timeText: string; timeHint: string } {
+  const created = Number(task?.created_at || 0);
+  const updated = Number(task?.updated_at || 0);
+  if (isTerminal) {
+    const end = updated || created;
+    return {
+      timeText: end ? `结束 ${formatTaskEndTime(end)}` : "",
+      timeHint: "任务结束时间（最近一次状态更新）",
+    };
+  }
+  return {
+    timeText: created ? `加入 ${formatTaskEndTime(created)}` : "",
+    timeHint: "任务加入时间",
+  };
 }
 
 onMounted(() => {

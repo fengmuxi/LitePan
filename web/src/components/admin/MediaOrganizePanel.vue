@@ -514,10 +514,25 @@ function hasActiveTasks(): boolean {
   return tasks.value.some((t) => isTaskActive(t));
 }
 
+function hasScheduledTasks(): boolean {
+  return tasks.value.some(
+    (t) => !!t.config?.schedule_enabled && Number(t.config?.schedule_interval_minutes || 0) > 0,
+  );
+}
+
 const taskListPolling = useConditionalPolling({
   intervalMs: 4000,
   onTick: () => loadTasks(true),
   shouldPoll: hasActiveTasks,
+});
+
+// 定时任务在后端自行触发并结束，任务列表可能整个运行窗口都不处于“执行中”，
+// 因此不能用上面的活跃任务轮询。对启用定时的任务额外做低频刷新，
+// 保证上次/下次执行时间在无人盯日志面板时也能收敛到最新值。
+const scheduleListPolling = useConditionalPolling({
+  intervalMs: 30000,
+  onTick: () => loadTasks(true),
+  shouldPoll: () => hasScheduledTasks() && !hasActiveTasks(),
 });
 
 async function loadTasks(quiet = false) {
@@ -535,6 +550,7 @@ async function loadTasks(quiet = false) {
 
 function syncTaskListPolling() {
   taskListPolling.sync();
+  scheduleListPolling.sync();
 }
 
 async function setTaskScheduleEnabled(task: MediaOrganizeTask, enabled: boolean) {
@@ -747,13 +763,27 @@ async function handleStop(task: MediaOrganizeTask) {
   }
 }
 
-function patchTaskFromLogs(taskId: string, status?: string, lastRunResult?: MediaOrganizeTask["last_run_result"]) {
+function patchTaskFromLogs(
+  taskId: string,
+  status?: string,
+  lastRunResult?: MediaOrganizeTask["last_run_result"],
+  lastRunAt?: string,
+  nextRunAt?: string,
+) {
   const idx = tasks.value.findIndex((t) => t.id === taskId);
   if (idx < 0) return;
   const next = { ...tasks.value[idx] };
   let dirty = false;
   if (status && next.status !== status) {
     next.status = status;
+    dirty = true;
+  }
+  if (lastRunAt !== undefined && next.last_run_at !== lastRunAt) {
+    next.last_run_at = lastRunAt;
+    dirty = true;
+  }
+  if (nextRunAt !== undefined && next.next_run_at !== nextRunAt) {
+    next.next_run_at = nextRunAt;
     dirty = true;
   }
   if (lastRunResult !== undefined) {
@@ -772,10 +802,13 @@ async function loadLogs(taskId: string) {
     const data = await fetchMediaOrganizeLogs(taskId);
     logs.value = data.logs || [];
     logError.value = "";
-    patchTaskFromLogs(taskId, data.status, data.last_run_result);
+    patchTaskFromLogs(taskId, data.status, data.last_run_result, data.last_run_at, data.next_run_at);
     await nextTick();
     if (logBodyRef.value) logBodyRef.value.scrollTop = logBodyRef.value.scrollHeight;
     if (!["running", "planning", "stopping"].includes(data.status)) {
+      // 日志接口带回了终态与执行时间，但任务列表可能错过整段运行窗口；
+      // 这里强制拉一次完整任务列表，确保下次执行时间、统计与状态都刷新。
+      await loadTasks(true);
       stopLogPolling();
       if (logAutoCloseOnFinish.value && logTaskId.value === taskId) {
         scheduleLogPanelAutoClose();
@@ -1074,6 +1107,7 @@ function stopPageActivity() {
   clearLogAutoCloseTimer();
   stopLogPolling();
   taskListPolling.stop();
+  scheduleListPolling.stop();
   stopPlanProgressPolling();
 }
 

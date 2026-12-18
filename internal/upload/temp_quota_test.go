@@ -231,3 +231,116 @@ func TestExpiredCleanupNeverTouchesUserSourceFiles(t *testing.T) {
 func timeToFloat(t time.Time) float64 {
 	return float64(t.UnixNano()) / 1e9
 }
+
+// 回归：跨盘任务失败/取消后，中转文件默认仍留在磁盘（保留 7 天供续传）。
+// 若进入终态就立刻清零预扣，TempUsage 会低于真实磁盘占用，准入判断持续放行
+// 新下载任务，最终磁盘占用远超配置上限。文件在磁盘，配额就必须继续计入。
+func TestFailedTaskWithTempFileKeepsReservation(t *testing.T) {
+	dir := t.TempDir()
+	m := NewManager(Options{DataDir: dir})
+	defer m.runCancel()
+
+	tempDir := filepath.Join(dir, "upload_tasks")
+	_ = os.MkdirAll(tempDir, 0o755)
+	localPath := filepath.Join(tempDir, "failed.bin")
+	if err := os.WriteFile(localPath, []byte("123456"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	m.tasks["t"] = &taskState{
+		Task: Task{
+			TaskID: "t", Status: StatusFailed, Phase: PhaseUploading,
+			TotalBytes: 6, SourceType: SourceTypeCrossTransfer,
+		},
+		localPath:    localPath,
+		tempReserved: 6,
+	}
+	m.tempReservedBytes = 6
+	m.tempQuotaBytes = 10
+
+	// 终态但文件仍在：不得提前释放。
+	if released := m.releaseTaskTempBytesIfTerminal("t"); released {
+		t.Fatal("终态但文件仍在磁盘，不应释放配额")
+	}
+	if got := m.tempReservedBytes; got != 6 {
+		t.Fatalf("reserved=%d, want 6（文件仍占磁盘）", got)
+	}
+	// 配额如实计入 → 准入判断据此拦截超额下载。
+	if m.canReserveTempBytesLocked(5, 0) {
+		t.Fatal("已占 6/10，再预扣 5 会到 11，应被拒绝")
+	}
+	if !m.canReserveTempBytesLocked(4, 0) {
+		t.Fatal("已占 6/10，再预扣 4 正好到 10，应允许")
+	}
+
+	// 文件被真正删除（用户删除任务 / 过期清理）后，配额才释放。
+	_ = os.Remove(localPath)
+	m.releaseTaskTempBytes("t")
+	if got := m.tempReservedBytes; got != 0 {
+		t.Fatalf("reserved=%d, want 0", got)
+	}
+}
+
+// 回归：前置校验阶段就失败（无中转文件）的任务，必须照常释放预扣，
+// 否则这类任务会让配额永久虚占，后续下载在 runCond.Wait() 永久等待。
+func TestFailedTaskWithoutTempFileReleasesReservation(t *testing.T) {
+	m := NewManager(Options{})
+	seedTask(m, "t", taskState{
+		Task:         Task{TaskID: "t", Status: StatusRunning, Phase: PhaseDownloading, SourceType: SourceTypeCrossTransfer},
+		tempReserved: 4096,
+	})
+	m.tempReservedBytes = 4096
+
+	m.failTask("t", "播放服务未就绪")
+
+	if status, _, reserved := taskFields(m, "t"); status != StatusFailed {
+		t.Fatalf("status=%s, want failed", status)
+	} else if reserved != 0 || m.tempReservedBytes != 0 {
+		t.Fatalf("无临时文件的失败任务必须释放配额: task=%d manager=%d", reserved, m.tempReservedBytes)
+	}
+}
+
+// 回归：断点检查点是续传所必需的，即便主体文件暂不存在，也代表有中转数据占用磁盘。
+func TestCheckpointFileKeepsReservation(t *testing.T) {
+	dir := t.TempDir()
+	m := NewManager(Options{DataDir: dir})
+	defer m.runCancel()
+
+	tempDir := filepath.Join(dir, "upload_tasks")
+	_ = os.MkdirAll(tempDir, 0o755)
+	base := filepath.Join(tempDir, "partial.bin")
+	if err := os.WriteFile(base+".download", []byte("2048"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st := &taskState{
+		Task:         Task{TaskID: "t", Status: StatusFailed, SourceType: SourceTypeCrossTransfer},
+		localPath:    base,
+		tempReserved: 4096,
+	}
+	if !m.crossTransferTempFileExists(st) {
+		t.Fatal("检查点文件存在，应视为有中转文件占用磁盘")
+	}
+	if released := m.releaseTaskTempBytesIfTerminal("t"); released {
+		t.Fatal("检查点仍在，不应释放配额")
+	}
+}
+
+// 用户源文件（server_local）即便同名也不得被当作中转文件占用。
+func TestServerLocalSourceNeverCountsAsTemp(t *testing.T) {
+	dir := t.TempDir()
+	m := NewManager(Options{DataDir: dir})
+	defer m.runCancel()
+
+	userFile := filepath.Join(dir, "my-movie.mkv")
+	if err := os.WriteFile(userFile, []byte("USER DATA"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := &taskState{
+		Task:      Task{TaskID: "t", SourceType: SourceTypeServerLocal},
+		localPath: userFile,
+	}
+	if m.crossTransferTempFileExists(st) {
+		t.Fatal("用户源文件不得计入跨盘临时占用")
+	}
+}

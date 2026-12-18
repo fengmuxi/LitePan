@@ -125,6 +125,27 @@ func CleanupTempDir(dir string, active map[string]struct{}, maxAge time.Duration
 	return deleted, nil
 }
 
+// crossTransferTempFileExists 判断任务是否仍有跨盘中转文件占用磁盘。
+// localPath 是下载主体，".download"/".download.tmp" 是断点检查点，三者任一存在
+// 都代表这份中转数据还没落盘完毕、或成功后仍被保留，配额必须继续计入。
+// 只认 TempDir 内的跨盘文件：server_local 的用户源文件绝不能被当作中转占用。
+func (m *Manager) crossTransferTempFileExists(st *taskState) bool {
+	if st == nil || st.SourceType != SourceTypeCrossTransfer || st.localPath == "" {
+		return false
+	}
+	tempRoot := filepath.Clean(m.TempDir()) + string(os.PathSeparator)
+	base := filepath.Clean(st.localPath)
+	if !strings.HasPrefix(base+string(os.PathSeparator), tempRoot) {
+		return false
+	}
+	for _, p := range []string{base, base + ".download", base + ".download.tmp"} {
+		if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) activeTempPaths() map[string]struct{} {
 	active := make(map[string]struct{})
 	m.mu.Lock()

@@ -398,6 +398,8 @@ func (m *Manager) executeUpload(ctx context.Context, taskID string) {
 				st.Message = "上传任务已取消"
 				st.Error = "上传任务已取消"
 			})
+			// 终态统一走磁盘感知释放：中转文件仍在就保留预扣，已不在则回收。
+			m.releaseTaskTempBytesIfTerminal(taskID)
 			return
 		}
 		if shouldResetResumeState(err.Error()) {
@@ -413,6 +415,8 @@ func (m *Manager) executeUpload(ctx context.Context, taskID string) {
 				st.UploadedBytes = 0
 				st.Progress = 0
 			})
+			// 清空续传状态后文件仍需保留在磁盘等待用户重试，预扣随文件走。
+			m.releaseTaskTempBytesIfTerminal(taskID)
 			return
 		}
 		m.failTask(taskID, err.Error())

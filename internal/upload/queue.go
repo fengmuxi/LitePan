@@ -102,8 +102,16 @@ func (m *Manager) releaseTaskTempBytes(taskID string) {
 	m.runCond.Broadcast()
 }
 
-// releaseTaskTempBytesIfTerminal 仅在任务已离开活动队列（失败/取消/成功）时
-// 释放预扣配额；暂停/等待中的任务保留预扣（文件还在，恢复后继续用）。
+// releaseTaskTempBytesIfTerminal 仅在任务已离开活动队列（失败/取消/成功）
+// 且磁盘上已无对应跨盘中转文件时释放预扣配额。
+//
+// 这里不能只看状态：失败/取消任务的临时文件默认保留数天供续传，
+// 若进入终态就立刻清零预扣，TempUsage 会低于真实磁盘占用，导致
+// canReserveTempBytesLocked 持续放行新下载任务，最终磁盘超出上限。
+// 配额必须与磁盘文件同生共死——文件还在就继续计入，文件真正删掉后
+// 由 CleanupExpiredFailedTemp / cleanupLocalSourceAfterDelete 等路径释放。
+//
+// 暂停/等待中的任务同理保留预扣（文件还在，恢复后继续用）。
 // 返回是否真正释放，供调用方决定是否广播唤醒等待中的下载任务。
 func (m *Manager) releaseTaskTempBytesIfTerminal(taskID string) bool {
 	m.mu.Lock()
@@ -111,6 +119,11 @@ func (m *Manager) releaseTaskTempBytesIfTerminal(taskID string) bool {
 	// 暂停不是终态：临时文件还在，用户恢复后继续用，预扣必须保留，
 	// 否则恢复时会重新预扣导致配额重复计数。
 	if !ok || st.tempReserved <= 0 || isActiveUploadStatus(st.Status) || st.Status == StatusPaused {
+		m.mu.Unlock()
+		return false
+	}
+	// 终态但中转文件仍在磁盘：保留预扣，等文件被真正删除时再释放。
+	if m.crossTransferTempFileExists(st) {
 		m.mu.Unlock()
 		return false
 	}

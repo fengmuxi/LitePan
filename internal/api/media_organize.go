@@ -356,11 +356,18 @@ func (h *Handler) getMediaOrganizeLogs(w http.ResponseWriter, r *http.Request) {
 	if len(task.LastRunResult) > 0 {
 		_ = json.Unmarshal(task.LastRunResult, &lastRunResult)
 	}
+	cfg, cfgErr := decodeMediaOrganizeConfig(task.Config)
+	nextRunAt := time.Time{}
+	if cfgErr == nil {
+		nextRunAt = nextScheduleRunAt(task, cfg)
+	}
 	// 面板每秒轮询日志，禁止浏览器/中间层缓存旧的空响应。
 	w.Header().Set("Cache-Control", "no-store")
 	writeOK(w, map[string]any{
 		"logs":            h.mediaOrganize.GetLogs(taskID),
 		"status":          task.Status,
+		"last_run_at":     FormatAPITime(task.LastRunAt),
+		"next_run_at":     FormatAPITime(nextRunAt),
 		"last_run_result": lastRunResult,
 	})
 }

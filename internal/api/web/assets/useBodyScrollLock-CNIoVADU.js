@@ -1,0 +1,1 @@
+import{B as e,V as t}from"./vue-vendor-DYxQlZLw.js";import{A as n,j as r}from"./index-CNi-N8NO.js";function i(){e(()=>{n()}),t(()=>{r()})}export{i as t};

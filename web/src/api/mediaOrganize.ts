@@ -194,6 +194,8 @@ export function fetchMediaOrganizeLogs(id: string) {
   return http.get<{
     logs: MediaOrganizeLogEntry[];
     status: string;
+    last_run_at?: string;
+    next_run_at?: string;
     last_run_result?: MediaOrganizeRunResult;
   }>(`/admin/media-organize/tasks/${id}/logs?_t=${Date.now()}`);
 }
