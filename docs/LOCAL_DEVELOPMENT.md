@@ -274,7 +274,7 @@ OAuth 相关：`oauth_server_url` 是**运行时设置**（`settings/registry.go
 
 ### 6.3 新增数据库迁移
 
-- 新增表/列请**新建**迁移文件：`internal/store/migrations/NNNN_name.sql`，按文件名数字排序执行。当前最大编号是 `0024`，新增从 `0025` 起——但先 `ls internal/store/migrations/` 并查 `git log main..upstream/main`，避免和上游撞号。
+- 新增表/列请**新建**迁移文件：`internal/store/migrations/NNNN_name.sql`，按文件名数字排序执行。fork 已占用 `0025`/`0026`，上游新增迁移在合并时顺延为 `0027`/`0028`；当前最大编号是 `0028`，新增从 `0029` 起——但先 `ls internal/store/migrations/` 并查 `git log main..upstream/main`，避免和上游撞号。
 - **不要改写已发布的迁移**，也不要删历史迁移；只改已应用过的迁移会让已有数据库 schema 与代码预期不一致。
 - 迁移 SQL 内**不能含分号字面量**（`Migrate()` 按 `;` 切分）。
 - 新增编号占用与冲突结论记进 `FORK_CHANGES.md`。
@@ -373,4 +373,4 @@ git push origin fengmuxi
 
 同步完成后：`make lint && make test`；若上游改了前端，再跑 `npm run type-check && npm run build`。最后更新 `FORK_CHANGES.md`。
 
-同步时值得多问一句：**上游是不是已经用另一种方式修了同一个问题？** 如果是，删掉自己的补丁，别合并它——这比解冲突本身更能防止技术债累积。
+同步时值得多问一句：**上游是不是已经用另一种方式修了同一个问题？** 如果是，比较谁的方案更合适就用谁的，并在代码注释和 `FORK_CHANGES.md` 做好标记；互补能力取并集，fork 更完整的能力（如跨盘整理、定时、仅移动不重命名）保留 fork。不要机械地删掉自己的补丁，那会回退用户明确要求的功能。

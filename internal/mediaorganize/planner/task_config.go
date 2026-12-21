@@ -14,11 +14,13 @@ func TaskConfigFromMap(cfg map[string]any) TaskConfig {
 		return TaskConfig{}
 	}
 	return TaskConfig{
+		SourceParentID:       strings.TrimSpace(strMap(cfg, "source_parent_id")),
 		TargetDirectoryID:    strings.TrimSpace(strMap(cfg, "target_directory_id")),
 		TargetRootID:         strings.TrimSpace(strMap(cfg, "target_root_id")),
 		TargetAccountID:      intMap(cfg, "target_account_id"),
 		DeleteSourceTransfer: boolMap(cfg, "delete_source_after_transfer"),
 		KeepOriginalName:     boolMap(cfg, "keep_original_name"),
+		DirectToTarget:       rules.SettingBool(cfg["direct_to_target"], false),
 		ActionType:           strings.TrimSpace(strMap(cfg, "action_type")),
 		MediaType:            strings.TrimSpace(strMap(cfg, "media_type")),
 		RenameMarker:         strings.TrimSpace(strMap(cfg, "rename_marker")),

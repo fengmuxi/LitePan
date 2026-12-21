@@ -9,6 +9,7 @@ import (
 	"litepan/internal/classifyorganize"
 	"litepan/internal/crosstransfer"
 	"litepan/internal/domain"
+	"litepan/internal/eventbus"
 	"litepan/internal/file"
 	"litepan/internal/logx"
 	"litepan/internal/mediaorganize"
@@ -23,6 +24,7 @@ func wireMediaOrganize(
 	files *file.Service,
 	logs *logx.Manager,
 	dataDir string,
+	bus *eventbus.Bus,
 	ai *aiorganize.Service,
 	classifier *classifyorganize.Service,
 	cross *crosstransfer.Service,
@@ -33,6 +35,7 @@ func wireMediaOrganize(
 		Settings:       st.settings,
 		DataDir:        dataDir,
 		Log:            logs.For(logx.ModuleFileOp),
+		Bus:            bus,
 		Classification: classifier,
 		Planner: plannerAdapter{
 			files:          files,

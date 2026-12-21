@@ -32,7 +32,7 @@ git push origin fengmuxi
 
 ## 当前改动清单
 
-> 2026-12-04 起记录。基线：`0a5fd49`（与上游 `main` 一致）。
+> 2026-12-04 起记录。基线：`0a5fd49`（与上游 `main` 一致）；2026-12-21 已同步到 `97cfbe90`，冲突按「择优 / 并集 / 标记」处理。
 
 | 日期 | 文件 / 模块 | 类型 | 改动内容 | 原因 | 上游状态 | 可收敛？ |
 |---|---|---|---|---|---|---|
@@ -53,30 +53,39 @@ git push origin fengmuxi
 | 2026-12-07 | `web/src/components/upload/TaskPanel.vue`、`web/src/styles/upload-task-panel.css` | 功能 | 任务面板所有任务（上传/跨盘/离线/聚合行）状态列加第二行统一时间戳：终态显示「结束 MM-DD HH:mm」（updated_at），非终态显示「加入 MM-DD HH:mm」（created_at）；带前缀消除语义歧义。尾列保持速度/操作复用不变，避免破坏"打开/重试"按钮 | 用户反馈不知道任务的加入时间/结束时间，希望一列统一显示、不同状态显示不同时间 | 未提交 | 可收敛 |
 | 2026-12-07 | `internal/api/media_organize.go`、`web/src/{api/mediaOrganize.ts,components/admin/MediaOrganizePanel.vue}` | 修复 | 整理任务定时执行后不刷新下次执行时间：日志接口补回 last_run_at/next_run_at + no-store，前端日志轮询 patch 两字段并在终态强制拉完整任务列表；新增 30s 低频轮询覆盖"无人盯日志面板时定时任务自行跑完"的窗口 | next_run_at 由 LastRunAt+间隔动态算，但日志轮询只 patch 状态、任务列表仅在有活跃任务时轮询，定时任务跑完整个窗口前端可能一次都没刷新 | 未提交 | 待观察 |
 | 2026-12-18 | `internal/upload/{queue.go,temp.go,worker.go,temp_quota_test.go}` | 修复（P0） | 跨盘失败任务临时空间配额漂移：终态释放前按磁盘真实文件判断（新增 crossTransferTempFileExists，只认 upload_tasks 内 cross_transfer 的 localPath 及 .download/.download.tmp），文件在则保留预扣、删文件后才释放；补齐上传阶段取消/shouldResetResumeState 两处漏调；新增 4 个回归用例 | 失败任务进入终态即清零预扣，但临时文件默认保留 7 天供续传 → TempUsage 低于真实磁盘占用，准入持续放行新下载，磁盘超出上限 | 未提交 | 待观察 |
+| 2026-12-21 | 全仓（同步 `upstream/main` `97cfbe90`） | 同步 + 冲突择优 | 33 个上游提交合并进 `fengmuxi`：19 处冲突按「上游更合适采用上游 / fork 更合适保留 fork / 互补取并集」处理；上游新增迁移因编号撞车顺延为 `0027/0028`；前端产物从合并后源码重新构建 | 上游 v1.0.0 带来 quick 整理、事件通知、TMDB 类型识别、后台菜单等能力；fork 的跨盘整理、定时、仅移动不重命名、空目录清扫、临时配额修复不能回退 | 已同步 | 不适用 |
 
-**「可收敛？」怎么判断**：每次同步时问一句——上游是不是已经用另一种方式修了同一个问题？如果是，**删掉自己的补丁，别合并它**。这是防止技术债累积的关键动作，比解冲突本身更重要。
+**「可收敛？」怎么判断**：每次同步时问一句——上游是不是已经用另一种方式修了同一个问题？如果是，**比较谁的方案更合适，用更好的那个，并在代码注释和本台账做好标记**。互补能力取并集；上游实现更完整就采用上游；fork 功能更完整（如跨盘整理、定时、仅移动不重命名）则保留 fork。不要机械地「删掉自己的补丁」，那会回退用户明确要求的能力。
 
 ## 迁移编号占用
 
 | 编号 | 来源 | 说明 |
 |---|---|---|
 | `0001` – `0024` | 上游 | 已入库迁移，不要改写 |
+| `0025` – `0026` | fork | `0025_upload_task_source_meta.sql`、`0026_upload_task_cleanup_dirs.sql`，已入库，不要改写 |
+| `0027` – `0028` | 上游（本次顺延） | 原 `0025_strm_runs.sql`、`0026_strm_initial_scan_done.sql`；fork 数据库尚未实例化，合并时顺延并在 SQL 文件头标记 |
 
-本地新增迁移从下一个可用编号开始；编号前先查 `ls internal/store/migrations/` 和 `git log main..upstream/main`，避免与上游新增迁移撞号。已应用过的迁移永不可改。
+本地新增迁移从下一个可用编号开始；当前最大编号为 `0028`，新增从 `0029` 起。编号前先查 `ls internal/store/migrations/` 和 `git log main..upstream/main`，避免与上游新增迁移撞号。已应用过的迁移永不可改；只有「上游有、fork 尚未实例化」的迁移才能顺延编号。
 
 ## 冲突处理记录
 
 | 日期 | 上游提交 | 冲突文件 | 处理方式 | 结论 |
 |---|---|---|---|---|
-|  |  |  | 保留上游 / 保留本地 / 手工融合 |  |
+| 2026-12-21 | `97cfbe90` | `internal/api/media_organize.go`、`web/src/api/mediaOrganize.ts` | 手工融合（取并集） | 接纳上游 `SourceParentID`、`is_running`；保留 fork 的 `TargetAccountID` / `DeleteSource` / `KeepOriginalName` / 定时字段与 `last_run_at` / `next_run_at` |
+| 2026-12-21 | `97cfbe90` | `internal/app/wire_services.go`、`wire_mediaorganize.go` | 手工融合 | 采用 fork 的构造位置（`crossTransferSvc` 之后），同时补入上游 `core.bus`；两处均在代码注释标记 |
+| 2026-12-21 | `97cfbe90` | `internal/mediaorganize/{service.go,planner/*}`、`planner_test.go` | 手工融合（取并集） | 上游更合适：quickTasks、事件通知、`summary` 返回、TMDB 类型识别、`direct_to_target`、剧集散落检测；fork 更合适：跨盘整理注入、全局串行、panic 兜底、`keep_original_name`。双方测试都保留 |
+| 2026-12-21 | `97cfbe90` | `web/src/components/admin/MediaOrganizePanel.vue` | 保留上游 UI + 补回 fork 控件 | 采用上游 `TaskTileDialog` / quick 入口；重新补入 `keep_original_name`、`delete_source`、`schedule_enabled`、`schedule_interval_minutes`、跨账号提示；`loadLogs()` 取双方并集 |
+| 2026-12-21 | `97cfbe90` | `web/src/components/admin/CrossDrivePlainTransfer.vue`、`CrossDriveTransfer.vue` | 手工融合 | fork 的目录树勾选更完整，保留；上游 `DriverIcon` 与 flex 布局更合适，采纳 |
+| 2026-12-21 | `97cfbe90` | `internal/api/web/index.html`、`internal/api/web/assets/*` | 重新构建覆盖 | 以上游入口结构为基础，合并后源码整体 rebuild；不手工拼产物冲突 |
+| 2026-12-21 | `97cfbe90` | `internal/store/migrations/0025*`/`0026*`、`store_test.go` | 保留 fork + 顺延上游 | fork 已入库迁移不动；上游两个新迁移顺延为 `0027/0028`，测试版本号同步改 `28` |
 
 ## 同步检查清单
 
-- [ ] `git status` 干净，无未提交改动
-- [ ] 已查看 `git log main..upstream/main` 与 `git diff --stat`
-- [ ] `main` 以 `--ff-only` 快进，未产生本地提交
-- [ ] 冲突已解决，`rerere` 记录已生成（`.git/rr-cache`）
-- [ ] 新增迁移无编号冲突
-- [ ] `internal/api/web` 产物已重新构建（若前端有改动）
-- [ ] `make lint`、`make test` 通过
-- [ ] 本台账已更新：收敛掉的补丁、新改动、冲突结论
+- [ ] `git status` 干净，无未提交改动（待本次合并提交后复核）
+- [x] 已查看 `git log main..upstream/main` 与 `git diff --stat`
+- [x] `main` 以 `--ff-only` 快进，未产生本地提交
+- [x] 冲突已解决，`rerere` 记录已生成（`.git/rr-cache`）
+- [x] 新增迁移无编号冲突（上游 `0025/0026` 顺延为 `0027/0028`）
+- [x] `internal/api/web` 产物已重新构建（若前端有改动）
+- [ ] `make lint`、`make test` 通过：本机无 `golangci-lint`；`GOWORK=off go build ./...` 通过；`GOWORK=off go test ./...` 的失败项（symlink 权限、Windows 路径分隔符、文件锁）在干净上游 `main` 工作树同样复现，非本次合并引入
+- [x] 本台账已更新：收敛掉的补丁、新改动、冲突结论

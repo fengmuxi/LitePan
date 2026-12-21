@@ -125,6 +125,14 @@ export interface MediaOrganizeSettings {
   overwrite_existing: boolean;
 }
 
+export interface QuickMediaOrganizeSource {
+  accountId: number;
+  directoryId: string;
+  parentId: string;
+  path: string;
+  name: string;
+}
+
 export type MediaOrganizeTaskInput = {
   task_name: string;
   account_id: number;
@@ -154,6 +162,10 @@ export function fetchMediaOrganizeTasks() {
 
 export function createMediaOrganizeTask(input: MediaOrganizeTaskInput) {
   return http.post<MediaOrganizeTask>("/admin/media-organize/tasks", input);
+}
+
+export function createQuickMediaOrganizeTask(input: MediaOrganizeTaskInput & { source_parent_id: string; direct_to_target?: boolean }) {
+  return http.post<MediaOrganizeTask>("/admin/media-organize/quick-tasks", input);
 }
 
 export function updateMediaOrganizeTask(id: string, input: Partial<MediaOrganizeTaskInput>) {
@@ -194,6 +206,7 @@ export function fetchMediaOrganizeLogs(id: string) {
   return http.get<{
     logs: MediaOrganizeLogEntry[];
     status: string;
+    is_running: boolean;
     last_run_at?: string;
     next_run_at?: string;
     last_run_result?: MediaOrganizeRunResult;

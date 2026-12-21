@@ -79,6 +79,8 @@ func wireServices(cfg config.Config, logs *logx.Manager, st *storeBundle, core *
 	retentionSvc, retentionCoord := wireCacheRetention(st, fileSvc, core.cache, core.bus, logs)
 	aiOrganizeSvc := aiorganize.New(st.settings)
 	classifyOrganizeSvc := classifyorganize.New(st.settings)
+	// mediaOrganizeSvc 在 crossTransferSvc 之后构造（见下方），因为 fork 的跨盘整理
+	// 需要注入 crossTransferSvc；上游在此处构造的版本签名不同，采用 fork 方案。
 	strmScrapeSvc := strmscrape.New(strmscrape.Options{
 		Strm:     strmSvc,
 		Settings: st.settings,
@@ -168,7 +170,8 @@ func wireServices(cfg config.Config, logs *logx.Manager, st *storeBundle, core *
 		Log:     logs.For(logx.ModuleAPI),
 	})
 	// 整理服务依赖跨盘传输能力（跨盘整理），因此放在 crossTransferSvc 之后构造。
-	mediaOrganizeSvc := wireMediaOrganize(st, fileSvc, logs, cfg.DataDir, aiOrganizeSvc, classifyOrganizeSvc, crossTransferSvc)
+	// 上游: 传入事件总线用于 MediaOrganizeCompleted 通知；fork: 构造位置仍在 crossTransferSvc 之后。
+	mediaOrganizeSvc := wireMediaOrganize(st, fileSvc, logs, cfg.DataDir, core.bus, aiOrganizeSvc, classifyOrganizeSvc, crossTransferSvc)
 	lifecycle.media = mediaOrganizeSvc
 	strmSvc.SetOrganizeBusyChecker(mediaOrganizeSvc)
 	strmSvc.SetRetentionBusyChecker(retentionSvc)

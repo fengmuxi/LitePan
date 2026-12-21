@@ -1,1 +1,0 @@
-import{T as e}from"./index-CNi-N8NO.js";function t(t){let n=t?.includeHidden?`?include_hidden=1`:``;return e.get(`/admin/settings${n}`)}function n(t){return e.put(`/admin/settings`,t)}export{n,t};

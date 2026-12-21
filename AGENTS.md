@@ -132,7 +132,7 @@ npm run test:upload   # 前端上传分发器单测
 
 ### 数据库
 - 迁移是内嵌 SQL：`internal/store/migrations/NNNN_name.sql`，`loadMigrations()` 按文件名数字排序，`Migrate()` 比对 `schema_migrations` 后逐条在独立事务里执行。
-- **新增表/列请用新的迁移文件**（当前最大版本 `0024`），不要改写已经发布的迁移；迁移 SQL 内不能含分号字面量（按 `;` 切分）。
+- **新增表/列请用新的迁移文件**（当前最大版本 `0028`；fork 已占用 `0025`/`0026`，上游新增迁移顺延为 `0027`/`0028`），不要改写已经发布的迁移；迁移 SQL 内不能含分号字面量（按 `;` 切分）。
 - SQLite 写池 `SetMaxOpenConns(1)`、读池最多 4 连接；DSN 开启 `busy_timeout(5000)`、`journal_mode(WAL)`、`foreign_keys(on)`、`synchronous(NORMAL)`。测试可用 `store.Open(..., Memory: true)`。
 
 ### 日志与并发
@@ -167,7 +167,7 @@ cd web && npm run type-check && npm run build
 - `fengmuxi` 是长期开发分支，用 `git merge main` 吸收上游；**不要 rebase 已推送提交**，否则必须 force push，多设备历史会分叉。
 - 本地已开启 `rerere.enabled`，同类冲突只需解一次。
 - 同步前先看 `git log main..upstream/main` 与 `git diff --stat main..upstream/main`；同步后跑 `make lint && make test`，前端改动再跑 `npm run type-check && npm run build`。
-- 改动台账、迁移编号占用、冲突结论统一记入 `FORK_CHANGES.md`；若上游已用其他方式修复同一问题，应删掉本地补丁而非合并它。
+- 改动台账、迁移编号占用、冲突结论统一记入 `FORK_CHANGES.md`；若上游已用其他方式修复同一问题，比较谁的方案更合适就用谁的，并在代码注释和台账做好标记；互补能力取并集，fork 更完整的能力保留 fork，不要机械删掉本地补丁。
 
 ## 10. 边界
 
