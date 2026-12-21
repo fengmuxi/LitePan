@@ -266,7 +266,7 @@ OAuth 相关：`oauth_server_url` 是**运行时设置**（`settings/registry.go
 
 **如果新驱动走 OAuth 代理**，有三处身份标识不能乱改，否则授权会失效：
 
-- 默认 UA `LitePan/v0.5.8-Beta`（`internal/httpx/user_agent.go`）
+- 默认 UA `LitePan/v1.0.0`（`internal/httpx/user_agent.go`）
 - `driver.OAuthName()` 映射的中文注册名（须与授权服务端注册一致）
 - `web/src/version.ts` 的品牌版本（需与 UA 一致）
 

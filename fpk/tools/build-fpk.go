@@ -26,7 +26,7 @@ import (
 
 func main() {
 	arch := flag.String("arch", "x86", "目标架构: x86 | arm")
-	version := flag.String("version", "", "覆盖 manifest 的版本号（如 0.5.8-beta），留空则沿用 manifest")
+	version := flag.String("version", "", "覆盖 manifest 的版本号（如 1.0.0），留空则沿用 manifest")
 	fnpack := flag.String("fnpack", "fnpack", "fnpack 可执行文件路径")
 	dist := flag.String("dist", filepath.Join("fpk", "dist"), "fpk 输出目录")
 	skipBuild := flag.Bool("skip-build", false, "跳过 go build（复用已有二进制，仅重新打包）")

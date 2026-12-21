@@ -38,7 +38,7 @@ docker-save: docker-build
 
 # ---- fnOS 原生应用（fpk）----
 # 需要 fnpack（1.2.3+）在 PATH 中，或 make fpk-x86 FNPACK=/path/to/fnpack
-FPK_VERSION ?= 0.5.8-beta
+FPK_VERSION ?= 1.0.0
 FNPACK ?= fnpack
 
 icons:

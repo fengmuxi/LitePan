@@ -1,5 +1,5 @@
 appname               = LitePan
-version               = 0.5.8-beta
+version               = 1.0.0
 display_name          = LitePan
 desc                  = 多网盘聚合管理器：聚合挂载、STRM 刮削、目录整理、缓存管理与自动联动，让网盘资源顺畅进入媒体库。默认账号密码admin/admin
 platform              = x86

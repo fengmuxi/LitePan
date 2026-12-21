@@ -119,7 +119,7 @@ npm run test:upload   # 前端上传分发器单测
 - 写请求（POST/PUT/PATCH/DELETE）过 `EnsureAdminAccess` 时做同源 CSRF 校验（`pkg/security/origin.go`）：同源请求（本机 / 局域网 IP / 域名直访）天然放行；经 FN Connect 等网关转发时 Origin 与后端 Host 不一致会被 403。后台「信任的跨域来源」（`trusted_cors_origins`）支持 `https://*.example.com` 通配子域名，与环境变量 `LITEPAN_CORS_ORIGINS` 并列生效，且**每次直查 configs 表不走 adminauth 的快照缓存**，改完即生效。
 - **本地打包不需要配置任何 OAuth client_secret**——密钥保留在授权服务端，代码里只有注册名。
 - 三个身份标识不能随意改，否则 A 类驱动的授权会失效：
-  1. 默认 UA `LitePan/v0.5.8-Beta`（`internal/httpx/user_agent.go`），授权服务端据此识别官方转发；
+  1. 默认 UA `LitePan/v1.0.0`（`internal/httpx/user_agent.go`），授权服务端据此识别官方转发；
   2. `driver.OAuthName()` 映射的中文注册名（如 `123云盘Open`，见各驱动 `driver.go`），须与授权服务端注册一致；
   3. `web/src/version.ts` 的品牌版本，需与 UA 保持一致。
 - `pkg/secretkey/key.go` 首次启动自动生成 `<DataDir>/secret.key`，用于管理会话签名、2FA 加密、API Key / STRM token 签名；**它不是 OAuth 密钥**，但必须随 data 目录一起备份，丢失会导致已加密数据无法解密。可用 `LITEPAN_SECRET_KEY` 显式指定。

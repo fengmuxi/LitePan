@@ -54,6 +54,7 @@ git push origin fengmuxi
 | 2026-12-07 | `internal/api/media_organize.go`、`web/src/{api/mediaOrganize.ts,components/admin/MediaOrganizePanel.vue}` | 修复 | 整理任务定时执行后不刷新下次执行时间：日志接口补回 last_run_at/next_run_at + no-store，前端日志轮询 patch 两字段并在终态强制拉完整任务列表；新增 30s 低频轮询覆盖"无人盯日志面板时定时任务自行跑完"的窗口 | next_run_at 由 LastRunAt+间隔动态算，但日志轮询只 patch 状态、任务列表仅在有活跃任务时轮询，定时任务跑完整个窗口前端可能一次都没刷新 | 未提交 | 待观察 |
 | 2026-12-18 | `internal/upload/{queue.go,temp.go,worker.go,temp_quota_test.go}` | 修复（P0） | 跨盘失败任务临时空间配额漂移：终态释放前按磁盘真实文件判断（新增 crossTransferTempFileExists，只认 upload_tasks 内 cross_transfer 的 localPath 及 .download/.download.tmp），文件在则保留预扣、删文件后才释放；补齐上传阶段取消/shouldResetResumeState 两处漏调；新增 4 个回归用例 | 失败任务进入终态即清零预扣，但临时文件默认保留 7 天供续传 → TempUsage 低于真实磁盘占用，准入持续放行新下载，磁盘超出上限 | 未提交 | 待观察 |
 | 2026-12-21 | 全仓（同步 `upstream/main` `97cfbe90`） | 同步 + 冲突择优 | 33 个上游提交合并进 `fengmuxi`：19 处冲突按「上游更合适采用上游 / fork 更合适保留 fork / 互补取并集」处理；上游新增迁移因编号撞车顺延为 `0027/0028`；前端产物从合并后源码重新构建 | 上游 v1.0.0 带来 quick 整理、事件通知、TMDB 类型识别、后台菜单等能力；fork 的跨盘整理、定时、仅移动不重命名、空目录清扫、临时配额修复不能回退 | 已同步 | 不适用 |
+| 2026-12-21 | `Makefile`、`fpk/src/manifest`、`fpk/tools/build-fpk.go`、`AGENTS.md`、`docs/LOCAL_DEVELOPMENT.md` | 修复 | FPK 包版本与主线品牌对齐到 `1.0.0`（fnOS manifest 不带 `v`），UA/前端品牌保持 `v1.0.0`；同步修正文档中的旧 UA `v0.5.8-Beta` | 上游 `main` 已切 `v1.0.0`，但 FPK 打包文件是 fork 独有、上游不存在，合并不会自动同步；此前打包仍沿用 `0.5.8-beta` | 已同步 | 不适用 |
 
 **「可收敛？」怎么判断**：每次同步时问一句——上游是不是已经用另一种方式修了同一个问题？如果是，**比较谁的方案更合适，用更好的那个，并在代码注释和本台账做好标记**。互补能力取并集；上游实现更完整就采用上游；fork 功能更完整（如跨盘整理、定时、仅移动不重命名）则保留 fork。不要机械地「删掉自己的补丁」，那会回退用户明确要求的能力。
 
